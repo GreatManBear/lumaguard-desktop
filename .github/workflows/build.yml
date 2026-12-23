@@ -11,5 +11,5 @@ jobs:
         shell: cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: OLED Guard
-          path: OLED Guard.exe
+          name: LumaGuard Desktop
+          path: LumaGuard Desktop.exe
