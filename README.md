@@ -9,7 +9,9 @@ One native program: about 300 KB, 2 MB of memory, and no measurable processor us
 
 ## What it does
 
-Every screen has its own settings. New screens are picked up as soon as you plug them in.
+**Automatic** is on by default: OLEDs turn black and fade their taskbar when unused, other screens dim, and everything
+powers off after 15 minutes away from the PC. Switch any screen to **Custom** to choose for yourself. New screens are
+picked up as soon as you plug them in.
 
 - **When unused:** leave it on, dim it or turn it black after a time you choose. A screen is unused when the mouse and the
   window you're typing in are elsewhere, so an OLED can rest while you work on another monitor. Fullscreen games and
@@ -18,7 +20,7 @@ Every screen has its own settings. New screens are picked up as soon as you plug
   others only go black, because Windows can't power off just one. It can also start on a timer
   or when nobody touches the PC. A key, a click or a real mouse movement brings everything back.
 - **Black out** (Ctrl+Alt+B): turns the OLED black right away.
-- **Taskbar:** hidden with a black cover on the screens you choose. Move the mouse there to show it.
+- **Taskbar:** fades or switches to black on the screens you choose. Move the mouse there to show it.
 - **Brightness:** uses the best control available: the monitor's own (DDC/CI, or IP Remote on Samsung smart monitors),
   then Windows' HDR level, then software dimming.
 - **Warm colours:** switches Windows' own Night light and sets its strength.
@@ -53,7 +55,8 @@ The access key is stored encrypted for your Windows account.
 
 - No software can promise to prevent burn-in. This only reduces how long static things stay lit.
 - Some monitors lock their brightness while HDR is on. The app notices and uses Windows' HDR level instead.
-- The taskbar cover doesn't give windows extra room.
+- A black taskbar doesn't give windows extra room. Windows' own auto-hide does, but only for every screen at once; it's
+  under the advanced options.
 - If one browser has windows on two screens and plays a video, both stay lit until Good night.
 - PlayStation controllers only count as activity when they appear as Xbox controllers, for example through Steam.
 - Windows has no official way to set the HDR level or Night light, so a Windows update could break those two.
