@@ -1,4 +1,4 @@
-# OLED Guard
+# LumaGuard Desktop
 
 A small Windows tray app that looks after OLED monitors, controls each screen's brightness, and switches everything off
 when you leave.
@@ -30,23 +30,22 @@ extend, duplicate and single-screen modes doesn't mix up your settings.
 
 ## Install
 
-There is no download yet, so build it yourself. You need Windows 11 and the
-[Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the C++ workload.
+1. Download `LumaGuard-Desktop.exe` from the [latest release](https://github.com/GreatManBear/lumaguard-desktop/releases/latest).
+2. Put it in a folder of its own, such as `Documents\LumaGuard Desktop`. Settings are saved next to it.
+3. Run it. Left-click the tray icon for settings, right-click for the menu.
 
-```
-git clone https://github.com/GreatManBear/oled-guard
-oled-guard\src\build.cmd
-```
+You need Windows 11. The program isn't signed, so Windows may warn you the first time: choose **More info**, then
+**Run anyway**. Each release lists a SHA-256 so you can check your download.
 
-Run `OLED Guard.exe`. Left-click the tray icon for settings, right-click for the menu. Settings are kept in a file next
-to the program.
+To build it yourself, install the [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the C++
+workload and run `src\build.cmd`.
 
 ## Samsung smart monitors
 
 These ignore the usual brightness commands but can be controlled over your home network:
 
 1. On the monitor, open Settings > All Settings > Connection > Network > Expert Settings > IP Remote and enable it.
-2. In OLED Guard, press **Connect to monitor**.
+2. In LumaGuard Desktop, press **Connect to monitor**.
 3. Choose Allow on the monitor.
 
 The access key is stored encrypted for your Windows account.
