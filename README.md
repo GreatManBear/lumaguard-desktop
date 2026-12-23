@@ -1,7 +1,7 @@
 # LumaGuard Desktop
 
-A small Windows tray app that looks after OLED monitors, controls each screen's brightness, and switches everything off
-when you leave.
+A small Windows tray app that looks after your screens: brightness, screens you're not using, and switching everything off
+when you leave. It works with any monitor or laptop screen and takes extra care of OLEDs.
 
 ![Settings window](docs/settings.png)
 
@@ -9,20 +9,23 @@ One native program: about 300 KB, 2 MB of memory, and no measurable processor us
 
 ## What it does
 
-**Automatic** is on by default: OLEDs turn black and fade their taskbar when unused, other screens dim, and everything
-powers off after 15 minutes away from the PC. Switch any screen to **Custom** to choose for yourself. New screens are
-picked up as soon as you plug them in.
+**Automatic** is on by default. On an OLED it shifts static things very slightly, hides the taskbar after 3 minutes unused
+and turns the screen black after 5 (10 if it's your only screen). Other screens are left alone. Everything powers off after
+15 minutes away from the PC. Switch any screen to **Custom** to choose for yourself. New screens are picked up as soon as
+you plug them in.
 
-- **When unused:** leave it on, dim it or turn it black after a time you choose. A screen is unused when the mouse and the
-  window you're typing in are elsewhere, so an OLED can rest while you work on another monitor. Fullscreen games and
-  playing videos keep it lit.
+- **When unused:** leave a screen on, dim it or turn it black after a time you choose. A screen is unused when the mouse and
+  the window you're using are elsewhere, so one can rest while you work on another. Fullscreen games and playing videos keep
+  it lit, and so does playing with an Xbox-style controller.
+- **Taskbar:** fades or switches to black once a screen has been unused for a while.
+- **Pixel shift:** moves the taskbar, and a window that has been maximized for 5 minutes, one pixel at a time and never more
+  than a few pixels. It works with any app and doesn't read the screen. Fullscreen games and videos aren't moved.
 - **Good night** (Ctrl+Alt+N): every screen goes black, then powers off after 20 seconds. Screens can be left out; then the
-  others only go black, because Windows can't power off just one. It can also start on a timer
-  or when nobody touches the PC. A key, a click or a real mouse movement brings everything back.
-- **Black out** (Ctrl+Alt+B): turns the OLED black right away.
-- **Taskbar:** fades or switches to black on the screens you choose. Move the mouse there to show it.
-- **Brightness:** uses the best control available: the monitor's own (DDC/CI, or IP Remote on Samsung smart monitors),
-  then Windows' HDR level, then software dimming.
+  others only go black, because Windows can't power off just one. It can also start on a timer or when nobody touches the
+  PC. A key, a click or a real mouse movement brings everything back.
+- **Black out** (Ctrl+Alt+B): turns the OLED black right away, or every screen if there's no OLED.
+- **Brightness:** uses the best control available: the screen's own (laptop panels, DDC/CI, or IP Remote on Samsung smart
+  monitors), then Windows' HDR level, then software dimming.
 - **Warm colours:** switches Windows' own Night light and sets its strength.
 
 Screens are recognised by the panel itself, not by Windows' display number, so unplugging one or changing between
@@ -37,6 +40,8 @@ extend, duplicate and single-screen modes doesn't mix up your settings.
 You need Windows 11. The program isn't signed, so Windows may warn you the first time: choose **More info**, then
 **Run anyway**. Each release lists a SHA-256 so you can check your download.
 
+To update, choose **Exit** from the tray menu and replace the file. Your settings stay.
+
 To build it yourself, install the [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the C++
 workload and run `src\build.cmd`.
 
@@ -50,8 +55,19 @@ These ignore the usual brightness commands but can be controlled over your home 
 
 The access key is stored encrypted for your Windows account.
 
+## Laptops and handhelds
+
+The built-in screen gets the same options as any other. The app tries to detect an OLED; if it guesses wrong, tick or untick
+**This is an OLED**. On most of these PCs, powering the screen off also puts the PC to sleep, so when you're just away the app
+only turns the screen black and leaves sleeping to Windows. Good night from the menu or hotkey does power it off.
+
+This part is new and hasn't been tested on a real laptop or handheld yet. Reports are welcome.
+
 ## Good to know
 
+- Snapped and floating windows aren't shifted, only maximized ones. Most OLED monitors also shift the whole picture
+  themselves, so keep that on.
+- Some Samsung monitors disconnect and reconnect on their own in standby. The app ignores that until the screens are back on.
 - No software can promise to prevent burn-in. This only reduces how long static things stay lit.
 - Some monitors lock their brightness while HDR is on. The app notices and uses Windows' HDR level instead.
 - A black taskbar doesn't give windows extra room. Windows' own auto-hide does, but only for every screen at once; it's
