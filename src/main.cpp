@@ -16,6 +16,7 @@
 #include <iphlpapi.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <dbt.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -48,11 +49,12 @@ static const wchar_t kBarClass[] = L"OledGuardBar";
 static const wchar_t kSettingsClass[] = L"OledGuardSettings";
 static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-enum { WM_APP_TRAY = WM_APP + 1, WM_APP_SHOW, WM_APP_PANEL, WM_APP_PAIR, WM_APP_TEST_IDLE };   // TEST_IDLE: wParam = milliseconds of idle time to pretend have passed
+enum { WM_APP_TRAY = WM_APP + 1, WM_APP_SHOW, WM_APP_PANEL, WM_APP_PAIR, WM_APP_TEST_IDLE, WM_APP_REBUILD };   // TEST_IDLE: wParam = milliseconds of idle time to pretend have passed
 enum { T_TICK = 1, T_FADE, T_REFRESH };
 enum { HK_BLACKOUT = 1, HK_NIGHT };
 enum { M_BLACKOUT = 100, M_SETTINGS, M_EXIT, M_NIGHT, M_RESUME, M_PAUSE30, M_PAUSE60, M_PAUSE120, M_PAUSEINF, M_IN30, M_IN60, M_IN120, M_INCANCEL };
-enum { C_IDLE = 500, C_DIMTO, C_AWAY, C_KEEPLIT, C_AUTOSTART, C_TASKBAR, C_BLACKNOW, C_NIGHTNOW, C_NL = 520, C_NLK, C_NLKVAL, C_NLOPEN, C_MON = 1000 };  // C_MON + 10*i + {0 when-unused combo, 1 panel slider, 2 its value, 3 HDR slider, 4 its value, 5 connect button}
+enum { C_SCREEN = 500, C_AWAY, C_AUTOSTART, C_BLACKNOW, C_NIGHTNOW, C_NL = 520, C_NLK, C_NLKVAL, C_NLOPEN, C_MON = 1000 };  // C_MON + 10*i + {0 when-unused combo, 1 panel slider, 2 its value, 3 HDR slider, 4 its value, 5 connect button,
+                                                                                      // 6 idle time, 7 dim level, 8 hide taskbar, 9 Good night; + 500 keep lit}
 
 enum State { Lit, Dim, Black };          // also the per-monitor choice of what to do when it's unused
 enum Hw { HwUnknown, HwNo, HwDdc, HwNet };
@@ -63,6 +65,8 @@ struct Mon {
     RECT rc{};
     bool primary = false, clone = false;
     int mode = Lit;
+    int idleMin = 5, dimTo = 30; // when it counts as unused, and how far Dim goes
+    bool hideBar = false, night = true, keepLit = true;
     LUID adapter{}; UINT32 target_id = 0;
     bool hdr = false;            // Windows HDR is on for this monitor
     Hw hw = HwUnknown;           // real panel brightness, only probed while Settings is open
@@ -87,13 +91,12 @@ static HWND g_main, g_settings;
 static vector<Mon> g_mons;
 static wstring g_dir, g_ini, g_logPath;
 static UINT g_taskbarCreated;
-static int g_idleMin = 5, g_dimTo = 30, g_awayMin = 0;
+static int g_awayMin = 0;
+static wstring g_shown;                  // key of the screen picked in Settings
 static bool g_night = false, g_displaysOff = false;   // Good night: everything black, then the displays are switched off
-static bool g_hideBar = false;
 static ULONGLONG g_sleepAt = 0;          // "Good night in..." timer
 static ULONGLONG g_nightSince = 0, g_offAt = 0, g_lastInput = 0;
 static POINT g_nightPt;
-static bool g_keepLit = true;
 static ULONGLONG g_pauseUntil = 0;       // 0 = running, ~0 = until resumed
 static bool g_refreshPending = false;
 static int g_refreshTries = 0;
@@ -124,16 +127,15 @@ static int IniInt(const wchar_t* sec, const wchar_t* key, int def) {
 static void IniSet(const wchar_t* sec, const wchar_t* key, int v) {
     WritePrivateProfileStringW(sec, key, std::to_wstring(v).c_str(), g_ini.c_str());
 }
-static void SaveGlobals() {
-    IniSet(L"General", L"UnusedAfterMinutes", g_idleMin);
-    IniSet(L"General", L"DimToPercent", g_dimTo);
-    IniSet(L"General", L"GoodNightAfterMinutes", g_awayMin);
-    IniSet(L"General", L"KeepLitForFullscreenAndVideo", g_keepLit);
-    IniSet(L"General", L"HideTaskbarOnBlackScreens", g_hideBar);
-}
+static void SaveGlobals() { IniSet(L"General", L"GoodNightAfterMinutes", g_awayMin); }
 static void SaveMon(const Mon& m) {
     WritePrivateProfileStringW(m.key.c_str(), L"Name", m.name.c_str(), g_ini.c_str());
     IniSet(m.key.c_str(), L"WhenUnused", m.mode);   // 0 leave on, 1 dim, 2 black
+    IniSet(m.key.c_str(), L"UnusedAfterMinutes", m.idleMin);
+    IniSet(m.key.c_str(), L"DimToPercent", m.dimTo);
+    IniSet(m.key.c_str(), L"HideTaskbar", m.hideBar);
+    IniSet(m.key.c_str(), L"GoodNight", m.night);
+    IniSet(m.key.c_str(), L"KeepLitForFullscreenAndVideo", m.keepLit);
     IniSet(m.key.c_str(), L"SoftwareBrightness", m.soft);
     IniSet(m.key.c_str(), L"BrightnessLockedInHdr", m.hdrLocked);
 }
@@ -351,6 +353,12 @@ static bool ReadLayout(vector<Mon>& out) {
         if (!n) { complete = false; continue; }
         m.clone = n > 1;
         m.hdr = HdrOn(m);
+        const wchar_t* k = m.key.c_str();
+        m.idleMin = std::max(IniInt(k, L"UnusedAfterMinutes", 5), 1);
+        m.dimTo = std::clamp(IniInt(k, L"DimToPercent", 30), 0, 100);
+        m.hideBar = IniInt(k, L"HideTaskbar", 0);
+        m.night = IniInt(k, L"GoodNight", 1);
+        m.keepLit = IniInt(k, L"KeepLitForFullscreenAndVideo", 1);
         m.soft = std::clamp(IniInt(m.key.c_str(), L"SoftwareBrightness", 100), 20, 100);
         m.hdrLocked = IniInt(m.key.c_str(), L"BrightnessLockedInHdr", 0);
         out.push_back(m);
@@ -747,7 +755,7 @@ static bool ShellInFront() {      // Start, search, the tray flyouts or the task
 }
 static void UpdateBar(Mon& m, const POINT* pt, ULONGLONG now) {
     RECT r;
-    if (!g_hideBar || m.mode != Black || m.state == Black || Paused() || !TaskbarRect(m, r)) { DropBar(m); return; }
+    if (!m.hideBar || m.state == Black || Paused() || !TaskbarRect(m, r)) { DropBar(m); return; }
     if ((pt && PtInRect(&r, *pt)) || ShellInFront()) m.barUsed = now;
     if (now - m.barUsed < 1500 || FullscreenOn(m)) { DropBar(m); return; }
     if (!m.bar) {
@@ -778,7 +786,7 @@ static void Tray(DWORD msg) {
 static const wchar_t* StateName(State s) { return s == Lit ? L"lit" : s == Dim ? L"dimmed" : L"black"; }
 
 static bool KeepLit(Mon& m, ULONGLONG now, ULONGLONG idle) {
-    if (!g_keepLit) return false;
+    if (!m.keepLit) return false;
     auto because = [&](const wchar_t* what, HWND w) {
         DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
         wstring e = ExeOf(pid), t = wstring(what) + e.substr(e.find_last_of(L'\\') + 1);
@@ -850,7 +858,9 @@ static void Tick() {
         else if (havePt && input && (!moved || abs(pt.x - g_nightPt.x) + abs(pt.y - g_nightPt.y) > 80)) EndNight(L"input");
         else if (g_offAt && now >= g_offAt) {
             g_offAt = 0;
-            if (!g_displaysOff) { Log(L"Good night: switching displays off"); PostMessageW(g_main, WM_SYSCOMMAND, SC_MONITORPOWER, 2); }
+            bool all = true;                    // Windows can only power off every display together
+            for (auto& m : g_mons) all &= m.night;
+            if (all && !g_displaysOff) { Log(L"Good night: switching displays off"); PostMessageW(g_main, WM_SYSCOMMAND, SC_MONITORPOWER, 2); }
         }
     } else if (g_awayMin && !Paused()) {
         ULONGLONG away = now - g_lastInput, limit = g_awayMin * 60000ull;
@@ -863,18 +873,18 @@ static void Tick() {
         if (used && used == m.h) m.lastActive = now;
         ULONGLONG idle = now - m.lastActive;
         State want = Lit;
-        if (g_night) want = Black;
+        if (g_night && m.night) want = Black;
         else if (m.manual) {
             // Moving the mouse away right after pressing the hotkey must not wake it; coming back must.
             if (!m.armed) m.armed = under != m.h || now - lastMove > 1000;
             else if (moved && under == m.h) { m.manual = false; m.lastActive = now; }
             if (m.manual) want = Black;
-        } else if (m.mode && g_idleMin && !Paused()) {
-            if (idle >= g_idleMin * 60000ull) want = (State)m.mode;
+        } else if (m.mode && !Paused()) {
+            if (idle >= m.idleMin * 60000ull) want = (State)m.mode;
             if (want != Lit && KeepLit(m, now, idle)) want = Lit;
         }
         int base = !m.hdr && m.soft < 100 && !FullscreenOn(m) ? 255 * (100 - m.soft) / 100 : 0;   // off in fullscreen so games keep their fast present path
-        int target = want == Black ? 255 : want == Dim ? std::max(base, 255 * (100 - g_dimTo) / 100) : base;
+        int target = want == Black ? 255 : want == Dim ? std::max(base, 255 * (100 - m.dimTo) / 100) : base;
         if (want != m.state) { Log(L"%s: %s -> %s%s", m.name.c_str(), StateName(m.state), StateName(want), m.manual ? L" (manual)" : g_night ? L" (good night)" : L""); m.state = want; m.why.clear(); }
         if (target != m.target) {
             m.target = target;
@@ -893,7 +903,7 @@ static void SetTick() {
     for (auto& m : g_mons) {
         if (g_night) { ms = 250; break; }
         if (m.state != Lit) { ms = 100; break; }
-        if (m.mode || g_awayMin || g_sleepAt || m.soft < 100) ms = 1000;
+        if (m.mode || m.hideBar || g_awayMin || g_sleepAt || m.soft < 100) ms = 1000;
     }
     if (ms == g_tickMs) return;
     g_tickMs = ms;
@@ -971,7 +981,7 @@ static COLORREF g_text, g_sub, g_back;
 static int g_dpi = 96;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
-static const int kIdle[] = { 0, 1, 2, 3, 5, 10, 15, 20, 30, 60 };
+static const int kIdle[] = { 1, 2, 3, 5, 10, 15, 20, 30, 60 };
 static const int kTo[] = { 10, 20, 30, 40, 50, 60, 70 };
 static const int kAway[] = { 0, 5, 10, 15, 20, 30, 45, 60, 120 };
 
@@ -989,8 +999,8 @@ static void Check(const wchar_t* t, bool on, int x, int y, int w, int id) {
     SendMessageW(c, BM_SETCHECK, on, 0);
     Label(t, x + 24, y + 1, w, 20, nullptr, id + 20000, SS_NOTIFY);
 }
-template <int N> static void Combo(const int (&vals)[N], int cur, bool pct, int x, int y, int id) {
-    HWND c = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x, y, 130, 300, id);
+template <int N> static void Combo(const int (&vals)[N], int cur, bool pct, int x, int y, int id, int w = 130) {
+    HWND c = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x, y, w, 300, id);
     int best = 0;
     for (int i = 0; i < N; i++) {
         wstring t = pct ? std::to_wstring(vals[i]) + L"%" : !vals[i] ? L"Never" : vals[i] == 1 ? L"1 minute" : std::to_wstring(vals[i]) + L" minutes";
@@ -1008,6 +1018,7 @@ static void Slider(const wchar_t* name, int value, bool on, const wstring& sub, 
     SendMessageW(s, TBM_SETPOS, TRUE, value);
     EnableWindow(s, on);
     Label(on ? (std::to_wstring(value) + L"%").c_str() : L"", X + 364, y + 4, 48, 20, nullptr, id + 1, SS_RIGHT);
+    if (sub.empty()) { y += 42; return; }
     Label(sub.c_str(), X + 98, y + 27, 332, 20, nullptr, subId);
     y += 54;
 }
@@ -1043,16 +1054,28 @@ static void BuildSettings() {
 
     const int W = 460, X = 24;
     int y = 18;
-    for (size_t i = 0; i < g_mons.size(); i++) {
+    size_t i = 0;
+    for (size_t k = 0; k < g_mons.size(); k++) if (g_mons[k].key == g_shown) i = k;
+    if (!g_mons.empty()) {
+        Label(L"Screen", X, y + 4, 92, 20, g_bold);
+        HWND pick = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, X + 98, y, 314, 300, C_SCREEN);
+        for (auto& q : g_mons) SendMessageW(pick, CB_ADDSTRING, 0, (LPARAM)(q.name + (q.primary ? L"  (main)" : L"")).c_str());
+        SendMessageW(pick, CB_SETCURSEL, i, 0); y += 46;
+
         Mon& m = g_mons[i];
         int id = C_MON + 10 * (int)i;
-        Label((m.name + (m.primary ? L"  (main display)" : L"")).c_str(), X, y, W - 2 * X, 22, g_bold); y += 26;
+        g_shown = m.key;
+        PanelRow(i, y); y += 4;
         Label(L"When unused", X, y + 4, 92);
         HWND c = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, X + 98, y, 190, 200, id);
         for (auto t : { L"Leave it on", L"Dim it", L"Turn it black (for OLED)" }) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)t);
-        SendMessageW(c, CB_SETCURSEL, m.mode, 0); y += 38;
-        PanelRow(i, y);
-        y += 14;
+        SendMessageW(c, CB_SETCURSEL, m.mode, 0);
+        if (m.mode) Combo(kIdle, m.idleMin, false, X + 298, y, id + 6, 114);
+        y += 36;
+        if (m.mode == Dim) { Label(L"Dim to", X, y + 4, 92); Combo(kTo, m.dimTo, true, X + 98, y, id + 7); y += 38; }
+        if (m.mode) { Check(L"Keep it on during fullscreen games and videos", m.keepLit, X, y, 380, id + 500); y += 28; }
+        Check(L"Hide the taskbar on this screen", m.hideBar, X, y, 380, id + 8); y += 28;
+        Check(L"Turn it off at Good night", m.night, X, y, 380, id + 9); y += 42;
         if (m.hw == HwUnknown && !m.clone) PanelPost(m, -1);
     }
     if (g_mons.empty()) { Label(L"No displays found.", X, y, 300); y += 36; }
@@ -1062,16 +1085,13 @@ static void BuildSettings() {
     if (NlGet(nlOn, kelvin)) {
         Check(L"Windows Night light (all screens)", nlOn, X, y, 260, C_NL);
         Ctl(WC_BUTTONW, L"Schedule...", BS_PUSHBUTTON | WS_TABSTOP, W - X - 110, y - 4, 110, 28, C_NLOPEN); y += 30;
-        Slider(L"Warmth", (6500 - kelvin) * 100 / 5300, true, L"", y, C_NLK, SUBTEXT + 102); y -= 12;
+        Slider(L"Warmth", (6500 - kelvin) * 100 / 5300, true, L"", y, C_NLK, 0);
     } else { Ctl(WC_BUTTONW, L"Open Windows Night light", BS_PUSHBUTTON | WS_TABSTOP, X, y, 200, 28, C_NLOPEN); y += 42; }
 
-    Label(L"Automatic", X, y, W - 2 * X, 22, g_title); y += 32;
-    Label(L"A screen counts as unused after", X, y + 4, 230); Combo(kIdle, g_idleMin, false, X + 240, y, C_IDLE); y += 34;
-    Label(L"Dimmed screens go down to", X, y + 4, 230);      Combo(kTo, g_dimTo, true, X + 240, y, C_DIMTO); y += 34;
-    Label(L"All screens off when PC is untouched for", X, y + 4, 240); Combo(kAway, g_awayMin, false, X + 240, y, C_AWAY); y += 40;
-    Check(L"Stay lit during fullscreen games and videos", g_keepLit, X, y, 380, C_KEEPLIT); y += 28;
+    Label(L"All screens", X, y, W - 2 * X, 22, g_title); y += 32;
+    Label(L"Good night when PC is untouched for", X, y + 4, 240); Combo(kAway, g_awayMin, false, X + 240, y, C_AWAY); y += 40;
     Check(L"Start with Windows", AutostartOn(), X, y, 380, C_AUTOSTART); y += 28;
-    Check(L"Hide the taskbar on screens set to turn black", g_hideBar, X, y, 380, C_TASKBAR); y += 42;
+    y += 14;
     Ctl(WC_BUTTONW, L"Black out OLED", BS_PUSHBUTTON | WS_TABSTOP, X, y, 200, 32, C_BLACKNOW);
     Ctl(WC_BUTTONW, L"Good night (all off)", BS_PUSHBUTTON | WS_TABSTOP, X + 212, y, 200, 32, C_NIGHTNOW); y += 36;
     Label(g_hotkeyOk ? L"Ctrl+Alt+B" : L"Ctrl+Alt+B is taken", X, y, 200, 20, nullptr, SUBTEXT + 100, SS_CENTER);
@@ -1122,12 +1142,15 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             int s = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
             size_t i = (size_t)(id - C_MON) / 10;
             if (s < 0) return 0;
-            if (id == C_IDLE) g_idleMin = kIdle[s];
-            else if (id == C_DIMTO) g_dimTo = kTo[s];
-            else if (id == C_AWAY) g_awayMin = kAway[s];
+            if (id == C_SCREEN) { if ((size_t)s < g_mons.size()) g_shown = g_mons[s].key; PostMessageW(w, WM_APP_REBUILD, 0, 0); return 0; }
+            if (id == C_AWAY) g_awayMin = kAway[s];
             else if (id >= C_MON && i < g_mons.size()) {
                 Mon& m = g_mons[i];
-                m.mode = s; m.manual = false; m.lastActive = GetTickCount64();
+                int what = (id - C_MON) % 10;
+                if (what == 6) m.idleMin = kIdle[s];
+                else if (what == 7) m.dimTo = kTo[s];
+                else { m.mode = s; m.manual = false; PostMessageW(w, WM_APP_REBUILD, 0, 0); }
+                m.lastActive = GetTickCount64();
                 SaveMon(m); Tray(NIM_MODIFY);
             }
             SaveGlobals(); Tick();
@@ -1135,25 +1158,28 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (code != BN_CLICKED) return 0;
         bool on = SendDlgItemMessageW(w, id, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        if (id == C_KEEPLIT) { g_keepLit = on; SaveGlobals(); }
+        if (id == IDOK) return 0;
         else if (id == C_AUTOSTART) SetAutostart(on);
-        else if (id == C_TASKBAR) { g_hideBar = on; SaveGlobals(); Tick(); }
         else if (id == C_NL) NlSetOn(on);
         else if (id == C_NLOPEN) ShellExecuteW(nullptr, L"open", L"ms-settings:nightlight", nullptr, nullptr, SW_SHOWNORMAL);
         else if (id == C_BLACKNOW) ToggleBlackout();
         else if (id == C_NIGHTNOW) { StartNight(L"button"); Tick(); }
         else if (id == IDCANCEL) DestroyWindow(w);
-        else if (id >= C_MON && id < C_MON + 1000 && (size_t)(id - C_MON) / 10 < g_mons.size()) {
-            Mon& m = g_mons[(id - C_MON) / 10];
+        else if (id >= C_MON && id < C_MON + 1000 && (size_t)(id - C_MON) % 500 / 10 < g_mons.size()) {
+            Mon& m = g_mons[(id - C_MON) % 500 / 10];
             if ((id - C_MON) % 10 == 5) {
                 m.pairing = true; m.note.clear();
                 if (HANDLE t = CreateThread(nullptr, 0, PairThread, new PairResult{ m.key, false, L"", {} }, 0, nullptr)) CloseHandle(t);
                 BuildSettings();
                 return 0;
             }
+            int what = id - C_MON >= 500 ? 10 : (id - C_MON) % 10;
+            if (what == 8) m.hideBar = on; else if (what == 9) m.night = on; else if (what == 10) m.keepLit = on; else return 0;
+            SaveMon(m); Tick();
         }
         return 0;
     }
+    case WM_APP_REBUILD: BuildSettings(); return 0;     // posted, so a control isn't destroyed inside its own notification
     case WM_DPICHANGED: {
         g_dpi = HIWORD(wp);
         RECT* r = (RECT*)lp;
@@ -1253,6 +1279,9 @@ static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == T_TICK) Tick(); else if (wp == T_FADE) Fade(); else if (wp == T_REFRESH) Refresh();
         return 0;
     case WM_DISPLAYCHANGE: OnDisplayChange(); return 0;
+    case WM_DEVICECHANGE:                       // a monitor was plugged in or removed
+        if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) { Log(L"Monitor %s", wp == DBT_DEVICEARRIVAL ? L"connected" : L"disconnected"); OnDisplayChange(); }
+        return TRUE;
     case WM_POWERBROADCAST:
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {   // time asleep isn't idle time
             g_lastInput = GetTickCount64();
@@ -1345,11 +1374,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_dir = exe; g_dir.resize(g_dir.find_last_of(L'\\') + 1);
     g_ini = g_dir + L"OLED Guard.ini"; g_logPath = g_dir + L"OLED Guard.log";
     bool firstRun = GetFileAttributesW(g_ini.c_str()) == INVALID_FILE_ATTRIBUTES;
-    g_idleMin = IniInt(L"General", L"UnusedAfterMinutes", 5);
-    g_dimTo = std::clamp(IniInt(L"General", L"DimToPercent", 30), 0, 100);
     g_awayMin = IniInt(L"General", L"GoodNightAfterMinutes", 0);
-    g_hideBar = IniInt(L"General", L"HideTaskbarOnBlackScreens", 0);
-    g_keepLit = IniInt(L"General", L"KeepLitForFullscreenAndVideo", 1);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX ic{ sizeof ic, ICC_BAR_CLASSES | ICC_STANDARD_CLASSES }; InitCommonControlsEx(&ic);
@@ -1371,6 +1396,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_nightKeyOk = RegisterHotKey(g_main, HK_NIGHT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'N');
     g_lastInput = GetTickCount64();
     RegisterPowerSettingNotification(g_main, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    DEV_BROADCAST_DEVICEINTERFACE_W db{ sizeof db, DBT_DEVTYP_DEVICEINTERFACE };
+    db.dbcc_classguid = { 0xe6f07b5f, 0xee97, 0x4a90, { 0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7 } };   // GUID_DEVINTERFACE_MONITOR
+    RegisterDeviceNotificationW(g_main, &db, DEVICE_NOTIFY_WINDOW_HANDLE);
     Log(L"Started%s", g_hotkeyOk ? L"" : L" (Ctrl+Alt+B is taken by another app)");
     Tray(NIM_ADD);
     Refresh();
