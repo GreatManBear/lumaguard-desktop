@@ -1,4 +1,4 @@
-// OLED Guard - small native tray app that protects OLED monitors and handles per-monitor brightness.
+// LumaGuard Desktop - small native tray app that protects OLED monitors and handles per-monitor brightness.
 //
 // Design rules:
 //  * Monitors are identified by the panel itself (EDID maker + serial), never by Windows' display number.
@@ -42,11 +42,11 @@
 using std::wstring;
 using std::vector;
 
-static const wchar_t kApp[] = L"OLED Guard";
-static const wchar_t kMainClass[] = L"OledGuardMain";
-static const wchar_t kOverlayClass[] = L"OledGuardOverlay";
-static const wchar_t kBarClass[] = L"OledGuardBar";
-static const wchar_t kSettingsClass[] = L"OledGuardSettings";
+static const wchar_t kApp[] = L"LumaGuard Desktop";
+static const wchar_t kMainClass[] = L"LumaGuardMain";
+static const wchar_t kOverlayClass[] = L"LumaGuardOverlay";
+static const wchar_t kBarClass[] = L"LumaGuardBar";
+static const wchar_t kSettingsClass[] = L"LumaGuardSettings";
 static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 enum { WM_APP_TRAY = WM_APP + 1, WM_APP_SHOW, WM_APP_PANEL, WM_APP_PAIR, WM_APP_TEST_IDLE, WM_APP_REBUILD };   // TEST_IDLE: wParam = milliseconds of idle time to pretend have passed
@@ -457,7 +457,7 @@ static std::string JsonGet(const std::string& j, const char* key) {
 }
 static bool Http(const wstring& ip, int port, const wchar_t* path, const std::string* post, int waitMs, std::string& reply) {
     struct H { HINTERNET h; ~H() { if (h) WinHttpCloseHandle(h); } };
-    H s{ WinHttpOpen(L"OLED Guard", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0) };
+    H s{ WinHttpOpen(L"LumaGuard Desktop", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0) };
     H c{ s.h ? WinHttpConnect(s.h, ip.c_str(), (INTERNET_PORT)port, 0) : nullptr };
     H r{ c.h ? WinHttpOpenRequest(c.h, post ? L"POST" : L"GET", path, nullptr, nullptr, nullptr, post ? WINHTTP_FLAG_SECURE : 0) : nullptr };
     if (!r.h) return false;
@@ -827,7 +827,7 @@ static void Tray(DWORD msg) {
     n.hIcon = icon;
     wstring names;
     for (auto& m : g_mons) if (m.mode) names += (names.empty() ? L"" : L", ") + m.name;
-    wstring tip = Paused() ? L"OLED Guard: paused" : names.empty() ? L"OLED Guard: nothing to protect" : L"OLED Guard: protecting " + names;
+    wstring tip = Paused() ? L"LumaGuard Desktop: paused" : names.empty() ? L"LumaGuard Desktop: no screens set up" : L"LumaGuard Desktop: on for " + names;
     wcsncpy_s(n.szTip, tip.c_str(), _TRUNCATE);
     if (!Shell_NotifyIconW(msg, &n) && msg == NIM_MODIFY) Shell_NotifyIconW(NIM_ADD, &n);
 }
@@ -1451,7 +1451,7 @@ static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
-    CreateMutexW(nullptr, FALSE, L"Local\\OledGuardSingleInstance");
+    CreateMutexW(nullptr, FALSE, L"Local\\LumaGuardSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND o = FindWindowW(kMainClass, nullptr);
         DWORD pid; if (o) { GetWindowThreadProcessId(o, &pid); AllowSetForegroundWindow(pid); PostMessageW(o, WM_APP_SHOW, 0, 0); }
@@ -1460,7 +1460,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_inst = inst;
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     g_dir = exe; g_dir.resize(g_dir.find_last_of(L'\\') + 1);
-    g_ini = g_dir + L"OLED Guard.ini"; g_logPath = g_dir + L"OLED Guard.log";
+    g_ini = g_dir + L"LumaGuard Desktop.ini"; g_logPath = g_dir + L"LumaGuard Desktop.log";
     bool firstRun = GetFileAttributesW(g_ini.c_str()) == INVALID_FILE_ATTRIBUTES;
     g_awayMin = IniInt(L"General", L"GoodNightAfterMinutes", 15);
 
