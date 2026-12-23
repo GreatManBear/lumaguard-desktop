@@ -9,13 +9,16 @@ One native program: about 300 KB, 2 MB of memory, and no measurable processor us
 
 ## What it does
 
-- **When unused:** choose per screen to leave it on, dim it or turn it black. A screen is unused when the mouse and the
+Every screen has its own settings. New screens are picked up as soon as you plug them in.
+
+- **When unused:** leave it on, dim it or turn it black after a time you choose. A screen is unused when the mouse and the
   window you're typing in are elsewhere, so an OLED can rest while you work on another monitor. Fullscreen games and
   playing videos keep it lit.
-- **Good night** (Ctrl+Alt+N): every screen goes black, then powers off after 20 seconds. It can also start on a timer
+- **Good night** (Ctrl+Alt+N): every screen goes black, then powers off after 20 seconds. Screens can be left out; then the
+  others only go black, because Windows can't power off just one. It can also start on a timer
   or when nobody touches the PC. A key, a click or a real mouse movement brings everything back.
 - **Black out** (Ctrl+Alt+B): turns the OLED black right away.
-- **Taskbar:** hidden with a black cover on OLED screens only. Move the mouse there to show it.
+- **Taskbar:** hidden with a black cover on the screens you choose. Move the mouse there to show it.
 - **Brightness:** uses the best control available: the monitor's own (DDC/CI, or IP Remote on Samsung smart monitors),
   then Windows' HDR level, then software dimming.
 - **Warm colours:** switches Windows' own Night light and sets its strength.
