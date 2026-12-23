@@ -1,0 +1,66 @@
+# OLED Guard
+
+A small Windows tray app that looks after OLED monitors, controls each screen's brightness, and switches everything off
+when you leave.
+
+![Settings window](docs/settings.png)
+
+One native program: about 300 KB, 2 MB of memory, and no measurable processor use while it waits.
+
+## What it does
+
+- **When unused:** choose per screen to leave it on, dim it or turn it black. A screen is unused when the mouse and the
+  window you're typing in are elsewhere, so an OLED can rest while you work on another monitor. Fullscreen games and
+  playing videos keep it lit.
+- **Good night** (Ctrl+Alt+N): every screen goes black, then powers off after 20 seconds. It can also start on a timer
+  or when nobody touches the PC. A key, a click or a real mouse movement brings everything back.
+- **Black out** (Ctrl+Alt+B): turns the OLED black right away.
+- **Taskbar:** hidden with a black cover on OLED screens only. Move the mouse there to show it.
+- **Brightness:** uses the best control available: the monitor's own (DDC/CI, or IP Remote on Samsung smart monitors),
+  then Windows' HDR level, then software dimming.
+- **Warm colours:** switches Windows' own Night light and sets its strength.
+
+Screens are recognised by the panel itself, not by Windows' display number, so unplugging one or changing between
+extend, duplicate and single-screen modes doesn't mix up your settings.
+
+## Install
+
+There is no download yet, so build it yourself. You need Windows 11 and the
+[Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the C++ workload.
+
+```
+git clone https://github.com/GreatManBear/oled-guard
+oled-guard\src\build.cmd
+```
+
+Run `OLED Guard.exe`. Left-click the tray icon for settings, right-click for the menu. Settings are kept in a file next
+to the program.
+
+## Samsung smart monitors
+
+These ignore the usual brightness commands but can be controlled over your home network:
+
+1. On the monitor, open Settings > All Settings > Connection > Network > Expert Settings > IP Remote and enable it.
+2. In OLED Guard, press **Connect to monitor**.
+3. Choose Allow on the monitor.
+
+The access key is stored encrypted for your Windows account.
+
+## Good to know
+
+- No software can promise to prevent burn-in. This only reduces how long static things stay lit.
+- Some monitors lock their brightness while HDR is on. The app notices and uses Windows' HDR level instead.
+- The taskbar cover doesn't give windows extra room.
+- If one browser has windows on two screens and plays a video, both stay lit until Good night.
+- PlayStation controllers only count as activity when they appear as Xbox controllers, for example through Steam.
+- Windows has no official way to set the HDR level or Night light, so a Windows update could break those two.
+
+Tested on a Samsung Odyssey G80SD and an Alienware AW2725QF.
+
+## Credits
+
+The Samsung protocol follows [samsung-odyssey-brightness](https://github.com/OldValencia/samsung-odyssey-brightness).
+Ideas, but no code, came from [OLED Engine](https://github.com/dxrksin/OLED-Engine) and
+[Display Dimmer](https://displaydimmer.com/). Not affiliated with Samsung, Dell or Microsoft.
+
+[MIT licence](LICENSE)
