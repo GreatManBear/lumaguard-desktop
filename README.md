@@ -5,13 +5,13 @@ when you leave. It works with any monitor or laptop screen and takes extra care 
 
 ![Settings window](docs/settings.png)
 
-One native program: about 300 KB, 2 MB of memory, and no measurable processor use while it waits.
+One native program: about 350 KB, 2 MB of memory (5 MB once you have opened Settings), and no measurable processor use while it waits.
 
 ## What it does
 
 **Automatic** is on by default. On an OLED it shifts static things very slightly, hides the taskbar after 3 minutes unused
 and turns the screen black after 5 (10 if it's your only screen). Other screens are left alone. Everything powers off after
-15 minutes away from the PC. Switch any screen to **Custom** to choose for yourself. New screens are picked up as soon as
+15 minutes away from the PC. Turn **Automatic** off for any screen to choose for yourself. New screens are picked up as soon as
 you plug them in.
 
 - **When unused:** leave a screen on, dim it or turn it black after a time you choose. A screen is unused when the mouse and
@@ -50,14 +50,14 @@ workload and run `src\build.cmd`.
 These ignore the usual brightness commands but can be controlled over your home network:
 
 1. On the monitor, open Settings > All Settings > Connection > Network > Expert Settings > IP Remote and enable it.
-2. In LumaGuard Desktop, press **Connect to monitor**.
+2. In LumaGuard Desktop, press **Connect**.
 3. Choose Allow on the monitor.
 
 The access key is stored encrypted for your Windows account.
 
 ## Laptops and handhelds
 
-The built-in screen gets the same options as any other. The app tries to detect an OLED; if it guesses wrong, tick or untick
+The built-in screen gets the same options as any other. The app tries to detect an OLED; if it guesses wrong, switch
 **This is an OLED**. On most of these PCs, powering the screen off also puts the PC to sleep, so when you're just away the app
 only turns the screen black and leaves sleeping to Windows. Good night from the menu or hotkey does power it off.
 
@@ -71,7 +71,7 @@ This part is new and hasn't been tested on a real laptop or handheld yet. Report
 - No software can promise to prevent burn-in. This only reduces how long static things stay lit.
 - Some monitors lock their brightness while HDR is on. The app notices and uses Windows' HDR level instead.
 - A black taskbar doesn't give windows extra room. Windows' own auto-hide does, but only for every screen at once; it's
-  under the advanced options.
+  under **More options**.
 - If one browser has windows on two screens and plays a video, both stay lit until Good night.
 - PlayStation controllers only count as activity when they appear as Xbox controllers, for example through Steam.
 - Windows has no official way to set the HDR level or Night light, so a Windows update could break those two.

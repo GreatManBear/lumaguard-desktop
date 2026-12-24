@@ -41,12 +41,14 @@
 #include <set>
 #include <string>
 #include <vector>
+namespace Gdiplus { using std::min; using std::max; }      // its headers expect the macros
+#include <gdiplus.h>
 #include "resource.h"
 
 using std::wstring;
 using std::vector;
 
-static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.1.2";
+static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.2.0";
 static const wchar_t kMainClass[] = L"LumaGuardMain";
 static const wchar_t kOverlayClass[] = L"LumaGuardOverlay";
 static const wchar_t kBarClass[] = L"LumaGuardBar";
@@ -57,7 +59,7 @@ enum { WM_APP_TRAY = WM_APP + 1, WM_APP_SHOW, WM_APP_PANEL, WM_APP_PAIR, WM_APP_
 enum { T_TICK = 1, T_FADE, T_REFRESH };
 enum { HK_BLACKOUT = 1, HK_NIGHT };
 enum { M_BLACKOUT = 100, M_SETTINGS, M_EXIT, M_NIGHT, M_RESUME, M_PAUSE30, M_PAUSE60, M_PAUSE120, M_PAUSEINF, M_IN30, M_IN60, M_IN120, M_INCANCEL };
-enum { C_SCREEN = 500, C_AWAY, C_AUTOSTART, C_ADVANCED, C_AUTOHIDE, C_ALLAUTO, C_BLACKNOW, C_NIGHTNOW, C_NL = 520, C_NLK, C_NLKVAL, C_NLOPEN, C_MON = 1000 };  // C_MON + 10*i + {0 when-unused combo, 1 panel slider, 2 its value, 3 HDR slider, 4 its value, 5 connect button,
+enum { C_AWAY = 501, C_AUTOSTART, C_ADVANCED, C_AUTOHIDE, C_ALLAUTO, C_BLACKNOW, C_NIGHTNOW, C_NL = 520, C_NLK, C_NLKVAL, C_NLOPEN, C_TAB = 600, C_MON = 1000 };  // C_MON + 10*i + {0 when-unused combo, 1 panel slider, 2 its value, 3 HDR slider, 4 its value, 5 connect button,
                                                                                       // 6 idle time, 7 dim level, 8 taskbar style, 9 Good night; + 500 keep lit, + 501 taskbar delay, + 502 taskbar fade,
                                                                                       // + 503 automatic/custom, + 504 is an OLED, + 505 pixel shift}
 
@@ -1282,10 +1284,226 @@ static void Refresh() {
 
 // ---------------------------------------------------------------- settings window
 
-static bool g_dark; static HBRUSH g_bg; static HFONT g_font, g_bold, g_title;
-static COLORREF g_text, g_sub, g_back;
+// Drawn in the style of Windows 11's Settings, on top of ordinary Windows controls so the keyboard and screen readers work as usual.
+// GDI+ comes with Windows and is only loaded while this window is open.
+struct Look { COLORREF back, card, edge, text, sub, field, hot, accent, onAccent, rail; };
+static Look g_l;
+static bool g_dark; static HBRUSH g_backBrush, g_cardBrush; static HFONT g_font, g_bold, g_small, g_glyphs, g_glyphsBig;
+static ULONG_PTR g_gdip;
 static int g_dpi = 96;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+struct Glyph { wchar_t c; RECT r; };
+static vector<RECT> g_cards, g_lines; static vector<Glyph> g_icons;     // painted behind the controls
+static HWND g_hotCtl, g_drag;
+
+static void LoadLook(bool dark) {
+    g_dark = dark;
+    HIGHCONTRASTW hc{ sizeof hc };
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON)) {
+        COLORREF b = GetSysColor(COLOR_WINDOW), t = GetSysColor(COLOR_WINDOWTEXT);
+        g_l = { b, b, t, t, t, b, b, GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_HIGHLIGHTTEXT), t };
+        g_dark = GetRValue(b) + GetGValue(b) + GetBValue(b) < 384;
+    } else {
+        g_l = dark ? Look{ RGB(32, 32, 32), RGB(43, 43, 43), RGB(58, 58, 58), RGB(255, 255, 255), RGB(170, 170, 170), RGB(55, 55, 55), RGB(64, 64, 64), RGB(96, 205, 255), 0, RGB(150, 150, 150) }
+                   : Look{ RGB(243, 243, 243), RGB(255, 255, 255), RGB(226, 226, 226), RGB(27, 27, 27), RGB(96, 96, 96), RGB(251, 251, 251), RGB(240, 240, 240), RGB(0, 95, 184), 0, RGB(138, 138, 138) };
+        BYTE pal[32]; DWORD cb = sizeof pal;      // the accent colour in the shades Windows uses for each theme
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", L"AccentPalette", RRF_RT_REG_BINARY, nullptr, pal, &cb) == ERROR_SUCCESS && cb == sizeof pal) {
+            const BYTE* c = pal + (dark ? 4 : 16);
+            auto light = [](int r, int g, int b) { return (r * 3 + g * 6 + b) / 10; };
+            if (dark ? light(c[0], c[1], c[2]) > 130 : light(c[0], c[1], c[2]) < 150) g_l.accent = RGB(c[0], c[1], c[2]);      // otherwise it would hardly show: keep the blue
+        }
+        g_l.onAccent = GetRValue(g_l.accent) * 3 + GetGValue(g_l.accent) * 6 + GetBValue(g_l.accent) > 1400 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+    }
+    if (g_backBrush) DeleteObject(g_backBrush);
+    if (g_cardBrush) DeleteObject(g_cardBrush);
+    g_backBrush = CreateSolidBrush(g_l.back); g_cardBrush = CreateSolidBrush(g_l.card);
+}
+static bool WindowsIsDark() {
+    DWORD light = 1, cb = sizeof light;
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &cb);
+    return !light;
+}
+static void DressWindow(HWND w) {
+    SetWindowTheme(w, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);      // its scroll bar
+    BOOL d = g_dark; DwmSetWindowAttribute(w, DWMWA_USE_IMMERSIVE_DARK_MODE, &d, sizeof d);
+    DwmSetWindowAttribute(w, DWMWA_CAPTION_COLOR, &g_l.back, sizeof g_l.back);      // Windows 11 only, ignored elsewhere
+}
+
+struct Canvas {        // paints off screen first, so nothing flickers
+    HDC to, dc; HBITMAP bm; HGDIOBJ old; RECT r;
+    Canvas(HDC target, const RECT& area) : to(target), dc(CreateCompatibleDC(target)), bm(CreateCompatibleBitmap(target, area.right - area.left, area.bottom - area.top)), old(SelectObject(dc, bm)), r(area) {
+        SetWindowOrgEx(dc, r.left, r.top, nullptr); SetBkMode(dc, TRANSPARENT);
+    }
+    ~Canvas() { BitBlt(to, r.left, r.top, r.right - r.left, r.bottom - r.top, dc, r.left, r.top, SRCCOPY); SelectObject(dc, old); DeleteObject(bm); DeleteDC(dc); }
+};
+static Gdiplus::Color Gp(COLORREF c) { return Gdiplus::Color(GetRValue(c), GetGValue(c), GetBValue(c)); }
+static void Round(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF edge = CLR_INVALID) {      // CLR_INVALID = none
+    using namespace Gdiplus;
+    Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    float in = edge == CLR_INVALID ? 0 : 0.5f, x = r.left + in, y = r.top + in, w = r.right - r.left - 2 * in, h = r.bottom - r.top - 2 * in, d = std::min({ radius * 2.0f, w, h });
+    if (d <= 0) return;
+    GraphicsPath p;
+    p.AddArc(x, y, d, d, 180, 90); p.AddArc(x + w - d, y, d, d, 270, 90); p.AddArc(x + w - d, y + h - d, d, d, 0, 90); p.AddArc(x, y + h - d, d, d, 90, 90); p.CloseFigure();
+    if (fill != CLR_INVALID) { SolidBrush b(Gp(fill)); g.FillPath(&b, &p); }
+    if (edge != CLR_INVALID) { Pen e(Gp(edge)); g.DrawPath(&e, &p); }
+}
+static void Text(HDC dc, const wchar_t* t, RECT r, HFONT f, COLORREF c, UINT how) {
+    HGDIOBJ old = SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, t, -1, &r, how | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    SelectObject(dc, old);
+}
+static bool OnCard(HWND c) {
+    RECT r; GetWindowRect(c, &r); MapWindowPoints(nullptr, g_settings, (POINT*)&r, 2);
+    POINT p{ (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+    for (auto& k : g_cards) if (PtInRect(&k, p)) return true;
+    return false;
+}
+static bool ShowsFocus(HWND c) { return GetFocus() == c && !(SendMessageW(c, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS); }
+static void PaintBack(HDC to) {
+    RECT r; GetClientRect(g_settings, &r);
+    Canvas c(to, r);
+    FillRect(c.dc, &r, g_backBrush);
+    for (auto& k : g_cards) Round(c.dc, k, S(8), g_l.card, g_l.edge);
+    HBRUSH e = CreateSolidBrush(g_l.edge);
+    for (auto& k : g_lines) FillRect(c.dc, &k, e);
+    DeleteObject(e);
+    for (auto& i : g_icons) { wchar_t t[2]{ i.c }; Text(c.dc, t, i.r, g_glyphs, g_l.text, DT_CENTER); }
+}
+
+// Taller than the screen (small laptops, handhelds, many options open): the page scrolls.
+static int g_scroll = 0, g_tall = 0;       // pixels scrolled, and the page's full height or 0 when it all fits
+static void ScrollTo(int at) {
+    RECT r; GetClientRect(g_settings, &r);
+    at = std::clamp<int>(at, 0, std::max<int>(g_tall - r.bottom, 0));
+    int dy = g_scroll - at;
+    if (!dy) return;
+    g_scroll = at;
+    for (auto* v : { &g_cards, &g_lines }) for (auto& k : *v) OffsetRect(&k, 0, dy);
+    for (auto& k : g_icons) OffsetRect(&k.r, 0, dy);
+    ScrollWindowEx(g_settings, 0, dy, nullptr, nullptr, nullptr, nullptr, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+    SCROLLINFO i{ sizeof i, SIF_POS }; i.nPos = at; SetScrollInfo(g_settings, SB_VERT, &i, TRUE);
+}
+static void Reveal(HWND c) {               // keep what the keyboard is on in view
+    if (!g_tall) return;
+    RECT r, k; GetClientRect(g_settings, &r); GetWindowRect(c, &k); MapWindowPoints(nullptr, g_settings, (POINT*)&k, 2);
+    if (k.top < S(12)) ScrollTo(g_scroll + k.top - S(12)); else if (k.bottom > r.bottom - S(12)) ScrollTo(g_scroll + k.bottom - r.bottom + S(12));
+}
+
+static LRESULT CALLBACK ComboProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        PAINTSTRUCT ps; HDC to = msg == WM_PAINT ? BeginPaint(h, &ps) : (HDC)wp;
+        {
+            RECT r; GetClientRect(h, &r);
+            Canvas c(to, r);
+            FillRect(c.dc, &r, OnCard(h) ? g_cardBrush : g_backBrush);
+            bool focus = ShowsFocus(h);
+            Round(c.dc, r, S(4), g_hotCtl == h ? g_l.hot : g_l.field, focus ? g_l.text : g_l.edge);
+            wchar_t t[128] = L""; int i = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+            if (i >= 0 && SendMessageW(h, CB_GETLBTEXTLEN, i, 0) < 128) SendMessageW(h, CB_GETLBTEXT, i, (LPARAM)t);
+            RECT a{ r.left + S(11), r.top, r.right - S(30), r.bottom }, b{ r.right - S(30), r.top, r.right - S(4), r.bottom };
+            Text(c.dc, t, a, g_font, g_l.text, DT_LEFT); Text(c.dc, L"\xE70D", b, g_glyphs, g_l.sub, DT_CENTER);
+        }
+        if (msg == WM_PAINT) EndPaint(h, &ps);
+        return 0;
+    }
+    if (msg == WM_MOUSEMOVE && g_hotCtl != h) { g_hotCtl = h; TRACKMOUSEEVENT t{ sizeof t, TME_LEAVE, h }; TrackMouseEvent(&t); InvalidateRect(h, nullptr, FALSE); }
+    if (msg == WM_MOUSELEAVE && g_hotCtl == h) { g_hotCtl = nullptr; InvalidateRect(h, nullptr, FALSE); }
+    if (msg == WM_NCDESTROY) { if (g_hotCtl == h) g_hotCtl = nullptr; RemoveWindowSubclass(h, ComboProc, 0); }
+    if (msg == WM_MOUSEWHEEL && !SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0)) return SendMessageW(GetParent(h), msg, wp, lp);    // scroll the page rather than change a setting by accident
+    if (msg == WM_SETFOCUS) Reveal(h);
+    LRESULT res = DefSubclassProc(h, msg, wp, lp);
+    if (msg == CB_SETCURSEL || msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL || msg == CB_SHOWDROPDOWN || msg == WM_COMMAND || msg == WM_UPDATEUISTATE) InvalidateRect(h, nullptr, FALSE);
+    return res;
+}
+
+static LRESULT CALLBACK SliderProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    RECT r; GetClientRect(h, &r);
+    int pad = S(12), len = std::max<int>(r.right - 2 * pad, 1);
+    auto tell = [&](int what) { SendMessageW(GetParent(h), WM_HSCROLL, what, (LPARAM)h); };
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: case WM_PRINTCLIENT: {
+        PAINTSTRUCT ps; HDC to = msg == WM_PAINT ? BeginPaint(h, &ps) : (HDC)wp;
+        {
+            Canvas c(to, r);
+            FillRect(c.dc, &r, OnCard(h) ? g_cardBrush : g_backBrush);
+            bool on = IsWindowEnabled(h);
+            int x = pad + len * (int)DefSubclassProc(h, TBM_GETPOS, 0, 0) / 100, y = r.bottom / 2;
+            Round(c.dc, { pad, y - S(2), r.right - pad, y + S(2) }, S(2), on ? g_l.rail : g_l.edge);
+            if (on) {
+                if (x > pad) Round(c.dc, { pad, y - S(2), x, y + S(2) }, S(2), g_l.accent);
+                int a = S(10), b = g_drag == h ? S(5) : g_hotCtl == h ? S(7) : S(6);
+                if (ShowsFocus(h)) Round(c.dc, { x - a - S(2), y - a - S(2), x + a + S(2), y + a + S(2) }, a + S(2), CLR_INVALID, g_l.text);
+                Round(c.dc, { x - a, y - a, x + a, y + a }, a, g_dark ? RGB(69, 69, 69) : RGB(255, 255, 255), g_l.edge);
+                Round(c.dc, { x - b, y - b, x + b, y + b }, b, g_l.accent);
+            }
+        }
+        if (msg == WM_PAINT) EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: SetFocus(h); SetCapture(h); g_drag = h; [[fallthrough]];      // a click goes straight to that spot
+    case WM_MOUSEMOVE:
+        if (g_hotCtl != h) { g_hotCtl = h; TRACKMOUSEEVENT t{ sizeof t, TME_LEAVE, h }; TrackMouseEvent(&t); InvalidateRect(h, nullptr, FALSE); }
+        if (g_drag == h) {
+            int v = std::clamp((GET_X_LPARAM(lp) - pad) * 100 / len, 0, 100);
+            if (v != (int)DefSubclassProc(h, TBM_GETPOS, 0, 0)) { DefSubclassProc(h, TBM_SETPOS, TRUE, v); tell(TB_THUMBTRACK); }
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP: if (g_drag == h) ReleaseCapture(); return 0;
+    case WM_MOUSEWHEEL: return SendMessageW(GetParent(h), msg, wp, lp);
+    case WM_SETFOCUS: Reveal(h); break;
+    case WM_CAPTURECHANGED: if (g_drag == h) { g_drag = nullptr; tell(TB_ENDTRACK); InvalidateRect(h, nullptr, FALSE); } return 0;
+    case WM_MOUSELEAVE: if (g_hotCtl == h) g_hotCtl = nullptr; InvalidateRect(h, nullptr, FALSE); break;
+    case WM_NCDESTROY: if (g_hotCtl == h) g_hotCtl = nullptr; if (g_drag == h) g_drag = nullptr; RemoveWindowSubclass(h, SliderProc, 0); break;
+    }
+    LRESULT res = DefSubclassProc(h, msg, wp, lp);
+    if (msg == TBM_SETPOS || msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_KEYDOWN || msg == WM_ENABLE || msg == WM_UPDATEUISTATE) InvalidateRect(h, nullptr, FALSE);
+    return res;
+}
+
+// Switches, screen tabs and buttons.
+static void PaintButton(const NMCUSTOMDRAW& n) {
+    HWND h = n.hdr.hwndFrom; int id = (int)n.hdr.idFrom;
+    RECT r; GetClientRect(h, &r);
+    Canvas c(n.hdc, r);
+    FillRect(c.dc, &r, OnCard(h) ? g_cardBrush : g_backBrush);
+    bool hot = n.uItemState & CDIS_HOT, down = n.uItemState & CDIS_SELECTED, off = n.uItemState & CDIS_DISABLED, focus = ShowsFocus(h);
+    bool on = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wchar_t t[128]; GetWindowTextW(h, t, 128);
+    DWORD kind = GetWindowLongW(h, GWL_STYLE) & BS_TYPEMASK;
+    if (id == C_ADVANCED) {
+        if (hot || focus) Round(c.dc, r, S(4), hot ? g_l.hot : CLR_INVALID, focus ? g_l.text : CLR_INVALID);
+        Text(c.dc, on ? L"\xE70E" : L"\xE70D", r, g_glyphs, g_l.sub, DT_CENTER);
+    } else if (kind == BS_AUTOCHECKBOX) {
+        int i = S(3); RECT a{ i, i, r.right - i, r.bottom - i };
+        if (focus) Round(c.dc, r, r.bottom / 2, CLR_INVALID, g_l.text);
+        Round(c.dc, a, (a.bottom - a.top) / 2, on ? g_l.accent : hot ? g_l.hot : g_l.field, on ? g_l.accent : g_l.rail);
+        int m = r.bottom / 2, k = down ? S(5) : hot ? S(7) : S(6), x = on ? a.right - (a.bottom - a.top) / 2 : a.left + (a.bottom - a.top) / 2;
+        Round(c.dc, { x - k, m - k, x + k, m + k }, k, on ? g_l.onAccent : g_l.sub);
+    } else if (kind == BS_AUTORADIOBUTTON) {
+        size_t i = id - C_TAB;
+        if (i >= g_mons.size()) return;
+        const Mon& m = g_mons[i];
+        Round(c.dc, r, S(8), on ? g_l.card : hot ? g_l.field : g_l.back, focus ? g_l.text : on ? g_l.accent : g_l.edge);
+        Text(c.dc, m.internal ? L"\xE7F8" : L"\xE7F4", { S(10), 0, S(42), r.bottom }, g_glyphsBig, on ? g_l.accent : g_l.sub, DT_CENTER);
+        wstring what = m.primary ? L"Main" : L"";
+        for (const wchar_t* add : { m.oled ? L"OLED" : L"", m.automatic ? L"Automatic" : L"Custom" }) if (*add) what += (what.empty() ? L"" : L" \x00B7 ") + wstring(add);
+        Text(c.dc, t, { S(50), S(9), r.right - S(8), S(30) }, g_bold, g_l.text, DT_LEFT);
+        Text(c.dc, what.c_str(), { S(50), S(29), r.right - S(8), S(47) }, g_small, g_l.sub, DT_LEFT);
+    } else {
+        Round(c.dc, r, S(id == C_BLACKNOW || id == C_NIGHTNOW ? 8 : 4), down ? g_l.card : hot ? g_l.hot : g_l.field, focus ? g_l.text : g_l.edge);
+        COLORREF ink = off || down ? g_l.sub : g_l.text;
+        if (id == C_BLACKNOW || id == C_NIGHTNOW) {
+            bool night = id == C_NIGHTNOW;
+            Text(c.dc, night ? L"\xE708" : L"\xE7F4", { S(14), 0, S(46), r.bottom }, g_glyphsBig, ink, DT_CENTER);
+            Text(c.dc, t, { S(56), S(8), r.right - S(8), S(28) }, g_font, ink, DT_LEFT);
+            Text(c.dc, night ? g_nightKeyOk ? L"Ctrl+Alt+N" : L"Ctrl+Alt+N is taken" : g_hotkeyOk ? L"Ctrl+Alt+B" : L"Ctrl+Alt+B is taken", { S(56), S(27), r.right - S(8), S(45) }, g_small, g_l.sub, DT_LEFT);
+        } else Text(c.dc, t, r, g_font, ink, DT_CENTER);
+    }
+}
 
 static const int kIdle[] = { 1, 2, 3, 5, 10, 15, 20, 30, 60 };
 static const int kTo[] = { 10, 20, 30, 40, 50, 60, 70 };
@@ -1297,22 +1515,26 @@ static const int kAway[] = { 0, 5, 10, 15, 20, 30, 45, 60, 120 };
 static HWND Ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, HFONT font = nullptr) {
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), g_settings, (HMENU)(INT_PTR)id, g_inst, nullptr);
     SendMessageW(c, WM_SETFONT, (WPARAM)(font ? font : g_font), 0);
+    if (!wcscmp(cls, TRACKBAR_CLASSW)) SetWindowSubclass(c, SliderProc, 0, 0);
     if (g_dark) SetWindowTheme(c, !wcscmp(cls, WC_COMBOBOXW) ? L"DarkMode_CFD" : L"DarkMode_Explorer", nullptr);
+    if (!wcscmp(cls, WC_COMBOBOXW)) {      // after the theme, which resets the height
+        SendMessageW(c, CB_SETITEMHEIGHT, (WPARAM)-1, S(30) - 6); SendMessageW(c, CB_SETITEMHEIGHT, 0, S(26));
+        SetWindowSubclass(c, ComboProc, 0, 0);
+    }
     return c;
 }
 enum { SUBTEXT = 9000 };
 static void Label(const wchar_t* t, int x, int y, int w, int h = 20, HFONT f = nullptr, int id = -1, DWORD st = 0) { Ctl(WC_STATICW, t, SS_NOPREFIX | st, x, y, w, h, id, f); }
-// Themed checkboxes can't draw light text, so the caption is a clickable label next to the box.
-static void Check(const wchar_t* t, bool on, int x, int y, int w, int id) {
-    HWND c = Ctl(WC_BUTTONW, t, BS_AUTOCHECKBOX | WS_TABSTOP, x, y + 3, 14, 14, id);
-    SendMessageW(c, BM_SETCHECK, on, 0);
-    Label(t, x + 24, y + 1, w, 20, nullptr, id + 20000, SS_NOTIFY);
-}
 static wstring Minutes(int v) { return !v ? L"Never" : v == 1 ? L"1 minute" : std::to_wstring(v) + L" minutes"; }
 static wstring Seconds(int v) { return v < 60 ? std::to_wstring(v) + L" seconds" : Minutes(v / 60); }
 static wstring Percent(int v) { return std::to_wstring(v) + L"%"; }
 static wstring FadeTime(int ms) { wchar_t b[32]; swprintf_s(b, ms == 1000 ? L"%g second" : L"%g seconds", ms / 1000.0); return b; }
-template <int N> static void Combo(const int (&vals)[N], int cur, wstring (*text)(int), int x, int y, int id, int w = 130) {
+static void Pick(std::initializer_list<const wchar_t*> items, int cur, int x, int y, int w, int id) {
+    HWND c = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x, y, w, 300, id);
+    for (auto t : items) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)t);
+    SendMessageW(c, CB_SETCURSEL, cur, 0);
+}
+template <int N> static void Combo(const int (&vals)[N], int cur, wstring (*text)(int), int x, int y, int w, int id) {
     HWND c = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x, y, w, 300, id);
     int best = 0;
     for (int i = 0; i < N; i++) {
@@ -1322,127 +1544,166 @@ template <int N> static void Combo(const int (&vals)[N], int cur, wstring (*text
     SendMessageW(c, CB_SETCURSEL, best, 0);
 }
 
-static void Slider(const wchar_t* name, int value, bool on, const wstring& sub, int& y, int id, int subId) {
-    const int X = 24;
-    Label(name, X, y + 4, 92);
-    HWND s = Ctl(TRACKBAR_CLASSW, name, TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, X + 92, y, 268, 28, id);
+// The page is a column of cards; a card is a stack of rows: icon, title, explanation, and a control on the right.
+static const int W = 500, PAD = 16, LEFT = 64, RIGHT = W - 32;
+static int g_cardTop;
+static void Open(int y) { g_cardTop = y; }
+static void Close(int& y, int gap = 12) { g_cards.push_back({ S(PAD), S(g_cardTop), S(W - PAD), S(y) }); y += gap; }
+static void Icon(wchar_t c, int y, int h) {
+    if (y != g_cardTop) g_lines.push_back({ S(PAD) + 1, S(y), S(W - PAD) - 1, S(y) + 1 });
+    if (c) g_icons.push_back({ c, { S(28), S(y), S(52), S(y + h) } });
+}
+// Returns the middle of the row. id = a switch the title should also flip.
+static int Row(wchar_t icon, const wchar_t* title, const wstring& sub, int& y, int right, int id = 0) {
+    int w = right - LEFT - 10, h = 0;
+    if (!sub.empty()) {
+        HDC dc = GetDC(g_settings); HGDIOBJ old = SelectObject(dc, g_small);
+        RECT r{ 0, 0, S(w), 0 }; DrawTextW(dc, sub.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old); ReleaseDC(g_settings, dc);
+        h = MulDiv(r.bottom, 96, g_dpi) + 1;
+    }
+    int all = h ? h + 43 : 46, top = y;
+    Icon(icon, y, all);
+    Label(title, LEFT, y + (h ? 11 : 13), w, 20, nullptr, id ? id + 20000 : -1, id ? SS_NOTIFY : 0);
+    if (h) Label(sub.c_str(), LEFT, y + 31, w, h, g_small, SUBTEXT);
+    y += all;
+    return top + all / 2;
+}
+static void Switch(wchar_t icon, const wchar_t* title, const wstring& sub, bool on, int& y, int id) {
+    int m = Row(icon, title, sub, y, RIGHT - 46, id);
+    SendMessageW(Ctl(WC_BUTTONW, title, BS_AUTOCHECKBOX | BS_NOTIFY | WS_TABSTOP | WS_GROUP, RIGHT - 43, m - 13, 46, 26, id), BM_SETCHECK, on, 0);
+}
+static void Slider(wchar_t icon, const wchar_t* name, int value, bool on, const wchar_t* sub, int& y, int id) {
+    int h = *sub ? 62 : 46;
+    Icon(icon, y, h);
+    Label(name, LEFT, y + (*sub ? 11 : 13), 104);
+    HWND s = Ctl(TRACKBAR_CLASSW, name, TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 164, y + (*sub ? 7 : 9), RIGHT - 164 - 44, 28, id);
     SendMessageW(s, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100));
     SendMessageW(s, TBM_SETPOS, TRUE, value);
     EnableWindow(s, on);
-    Label(on ? (std::to_wstring(value) + L"%").c_str() : L"", X + 364, y + 4, 48, 20, nullptr, id + 1, SS_RIGHT);
-    if (sub.empty()) { y += 42; return; }
-    Label(sub.c_str(), X + 98, y + 27, 332, 20, nullptr, subId);
-    y += 54;
+    Label(on ? (std::to_wstring(value) + L"%").c_str() : L"", RIGHT - 44, y + (*sub ? 11 : 13), 44, 20, nullptr, id + 1, SS_RIGHT);
+    if (*sub) Label(sub, 176, y + 36, RIGHT - 176, 18, g_small, SUBTEXT);
+    y += h;
 }
 enum Method { ByMonitor, ByHdr, ByOverlay };
 static Method Best(const Mon& m) { return m.hw >= HwDdc && !(m.hdr && m.hdrLocked) ? ByMonitor : m.hdr ? ByHdr : ByOverlay; }
 
 static void PanelRow(size_t i, int& y) {
     Mon& m = g_mons[i];
-    int id = C_MON + 10 * (int)i, sub = SUBTEXT + 2 * (int)i;
-    if (m.clone) { Slider(L"Brightness", 0, false, L"Not available while displays are duplicated", y, id + 1, sub); return; }
-    if (m.hw == HwUnknown) { Slider(L"Brightness", 0, false, L"Checking the monitor...", y, id + 1, sub); return; }
+    int id = C_MON + 10 * (int)i;
+    const wchar_t sun = 0xE706;
+    if (m.clone) { Slider(sun, L"Brightness", 0, false, L"Not available while displays are duplicated", y, id + 1); return; }
+    if (m.hw == HwUnknown) { Slider(sun, L"Brightness", 0, false, L"Checking the monitor...", y, id + 1); return; }
     Method b = Best(m);
-    Slider(L"Brightness", b == ByMonitor ? m.hwPct : b == ByHdr ? HdrLevel(m) : m.soft, true,
-        b == ByMonitor ? m.internal ? L"Using the screen's own brightness" : L"Using the monitor's own brightness" : b == ByHdr ? L"Using Windows' HDR level, not in HDR games" : L"Using software dimming. Off in fullscreen.", y, id + 1, sub);
-    if (b == ByMonitor && m.hdr) Slider(L"HDR desktop", HdrLevel(m), true, L"For normal apps. HDR games keep their own.", y, id + 3, sub + 1);
+    Slider(sun, L"Brightness", b == ByMonitor ? m.hwPct : b == ByHdr ? HdrLevel(m) : m.soft, true,
+        b == ByMonitor ? m.internal ? L"The screen's own brightness" : L"The monitor's own brightness" : b == ByHdr ? L"Windows' HDR level, not in HDR games" : L"Software dimming, off in fullscreen", y, id + 1);
+    if (b == ByMonitor && m.hdr) Slider(0xE7F4, L"HDR desktop", HdrLevel(m), true, L"For normal apps. HDR games keep their own.", y, id + 3);
     if (m.hw == HwNo && !m.internal && IsSamsung(m)) {
-        HWND c = Ctl(WC_BUTTONW, m.pairing ? L"Connecting..." : L"Connect to monitor", BS_PUSHBUTTON | WS_TABSTOP, 122, y, 160, 28, id + 5);
-        EnableWindow(c, !m.pairing);
-        wstring t = m.pairing ? L"When the monitor asks for permission, choose Allow." : !m.note.empty() ? m.note :
-            L"For its real brightness. Turn on IP Remote in the monitor's network settings first.";
-        Label(t.c_str(), 122, y + 33, 314, 42, nullptr, sub + 1);
-        y += 78;
+        int at = Row(0xE701, L"Use the monitor's own brightness", m.pairing ? L"When the monitor asks for permission, choose Allow." : !m.note.empty() ? m.note :
+            L"Turn on IP Remote in the monitor's network settings first.", y, RIGHT - 112);
+        EnableWindow(Ctl(WC_BUTTONW, m.pairing ? L"Connecting..." : L"Connect", BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP, RIGHT - 108, at - 15, 108, 30, id + 5), !m.pairing);
     }
 }
 
-static int LayOut() {      // returns the window height it needs
+static int LayOut(int room) {      // returns the window height
     HWND w = g_settings;
     SendMessageW(w, WM_SETREDRAW, FALSE, 0);
     while (HWND c = GetWindow(w, GW_CHILD)) DestroyWindow(c);
-    for (HFONT* f : { &g_font, &g_bold, &g_title }) if (*f) DeleteObject(*f);
-    auto mk = [](int px, int wt) { return CreateFontW(-S(px), 0, 0, 0, wt, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); };
-    g_font = mk(14, FW_NORMAL); g_bold = mk(15, FW_SEMIBOLD); g_title = mk(15, FW_SEMIBOLD);
+    for (HFONT* f : { &g_font, &g_bold, &g_small, &g_glyphs, &g_glyphsBig }) if (*f) DeleteObject(*f);
+    auto mk = [](int px, int wt, const wchar_t* face) { return CreateFontW(-S(px), 0, 0, 0, wt, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face); };
+    g_font = mk(14, FW_NORMAL, L"Segoe UI"); g_bold = mk(14, FW_SEMIBOLD, L"Segoe UI"); g_small = mk(12, FW_NORMAL, L"Segoe UI");
+    g_glyphs = mk(16, FW_NORMAL, L"Segoe MDL2 Assets"); g_glyphsBig = mk(22, FW_NORMAL, L"Segoe MDL2 Assets");
+    g_cards.clear(); g_lines.clear(); g_icons.clear();
+    auto heading = [](const wchar_t* t, int& y) { y += 4; Label(t, PAD + 2, y, W - 2 * PAD, 20, g_bold); y += 26; };
 
-    const int W = 460, X = 24;
-    int y = 18;
-    size_t i = 0;
-    for (size_t k = 0; k < g_mons.size(); k++) if (g_mons[k].key == g_shown) i = k;
-    if (!g_mons.empty()) {
-        bool all = true;
-        for (auto& q : g_mons) all &= q.automatic;
-        Check(L"Automatic for every screen (recommended)", all, X, y, 380, C_ALLAUTO); y += 36;
-        Label(L"Screen", X, y + 4, 92, 20, g_bold);
-        HWND pick = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, X + 98, y, 314, 300, C_SCREEN);
-        for (auto& q : g_mons) SendMessageW(pick, CB_ADDSTRING, 0, (LPARAM)(q.name + (q.primary ? L"  (main)" : L"")).c_str());
-        SendMessageW(pick, CB_SETCURSEL, i, 0); y += 38;
+    int y = 8;
+    size_t i = 0, n = g_mons.size();
+    for (size_t k = 0; k < n; k++) if (g_mons[k].key == g_shown) i = k;
+    if (n) {
+        if (n > 1) {
+            bool all = true;
+            for (auto& q : g_mons) all &= q.automatic;
+            Open(y); Switch(0xE73E, L"Automatic for every screen", L"Recommended. Or choose for each screen below.", all, y, C_ALLAUTO); Close(y);
+        }
+        int across = (int)std::min<size_t>(n, 3), wide = (W - 2 * PAD - 8 * (across - 1)) / across;
+        for (size_t k = 0; k < n; k++) {
+            HWND b = Ctl(WC_BUTTONW, g_mons[k].name.c_str(), BS_AUTORADIOBUTTON | BS_NOTIFY | (k ? 0 : WS_GROUP) | (k == i ? WS_TABSTOP : 0), PAD + (int)(k % across) * (wide + 8), y + (int)(k / across) * 64, wide, 56, C_TAB + (int)k);
+            SendMessageW(b, BM_SETCHECK, k == i, 0);
+        }
+        y += (int)((n - 1) / across + 1) * 64;
 
         Mon& m = g_mons[i];
         int id = C_MON + 10 * (int)i;
         g_shown = m.key;
-        Label(L"Mode", X, y + 4, 92);
-        HWND mo = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, X + 98, y, 190, 200, id + 503);
-        for (auto t : { L"Automatic", L"Custom" }) SendMessageW(mo, CB_ADDSTRING, 0, (LPARAM)t);
-        SendMessageW(mo, CB_SETCURSEL, !m.automatic, 0); y += 42;
-        PanelRow(i, y); y += 4;
-        Check(L"This is an OLED", m.oled, X, y, 380, id + 504); y += m.automatic ? 28 : 36;
-        if (m.automatic) {
-            wstring t = m.oled ? L"Shifts the taskbar and maximized windows very slightly.\nUnused: hides the taskbar after 3 minutes, turns black after " +
-                std::to_wstring(m.idleMin) + L".\nStays on during fullscreen games and videos." : L"Left as it is until Good night.\nChoose Custom to dim it, turn it black or hide its taskbar.";
-            Label(t.c_str(), X, y, W - 2 * X, 62, nullptr, SUBTEXT + 103);
-            y += m.oled ? 74 : 54;
-        } else {
-        Label(L"When unused", X, y + 4, 92);
-        HWND c = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, X + 98, y, 190, 200, id);
-        for (auto t : { L"Leave it on", L"Dim it", L"Turn it black" }) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)t);
-        SendMessageW(c, CB_SETCURSEL, m.mode, 0);
-        if (m.mode) Combo(kIdle, m.idleMin, Minutes, X + 298, y, id + 6, 114);
-        y += 36;
-        if (m.mode == Dim) { Label(L"Dim to", X, y + 4, 92); Combo(kTo, m.dimTo, Percent, X + 98, y, id + 7); y += 38; }
-        Label(L"Taskbar", X, y + 4, 92);
-        HWND b = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, X + 98, y, 314, 200, id + 8);
-        for (auto t : { L"Always show it", L"Fade it out when the screen is unused", L"Hide it at once when the screen is unused" }) SendMessageW(b, CB_ADDSTRING, 0, (LPARAM)t);
-        SendMessageW(b, CB_SETCURSEL, m.barStyle, 0); y += 36;
-        Label(L"Pixel shift", X, y + 4, 92);
-        HWND sh = Ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, X + 98, y, 314, 200, id + 505);
-        for (auto t : { L"Off", L"Taskbar", L"Taskbar and maximized windows" }) SendMessageW(sh, CB_ADDSTRING, 0, (LPARAM)t);
-        SendMessageW(sh, CB_SETCURSEL, m.shift, 0); y += 38;
-        Check(L"Show advanced options", g_advanced, X, y, 380, C_ADVANCED); y += 32;
-        if (g_advanced) {
-            if (m.barStyle) { Label(L"Hide taskbar after", X, y + 4, 200); Combo(kDelay, m.barDelay, Seconds, X + 210, y, id + 501); y += 34; }
-            if (m.barStyle == BarFade) { Label(L"Fade it over", X, y + 4, 200); Combo(kFade, m.barFade, FadeTime, X + 210, y, id + 502); y += 34; }
-            if (m.mode) { Check(L"Keep the screen on during fullscreen games and videos", m.keepLit, X, y, 380, id + 500); y += 28; }
-            Check(L"Turn this screen off at Good night", m.night, X, y, 380, id + 9); y += 28;
+        Open(y);
+        Switch(0xE73E, L"Automatic", !m.automatic ? L"Off: you choose what happens below." : m.oled ? L"Shifts the taskbar and maximized windows very slightly. When unused, hides the taskbar after 3 minutes and turns black after " +
+            std::to_wstring(m.idleMin) + L". Stays on during fullscreen games and videos." : L"Left as it is until Good night. Turn this off to dim it, turn it black or hide its taskbar.", m.automatic, y, id + 503);
+        PanelRow(i, y);
+        Switch(0xE7B3, L"This is an OLED", L"", m.oled, y, id + 504);
+        if (!m.automatic) {
+            int at = Row(0xE916, L"When unused", L"", y, 176);
+            Pick({ L"Leave it on", L"Dim it", L"Turn it black" }, m.mode, m.mode ? 196 : RIGHT - 150, at - 15, 142, id);
+            if (m.mode) Combo(kIdle, m.idleMin, Minutes, 346, at - 15, RIGHT - 346, id + 6);
+            if (m.mode == Dim) { at = Row(0, L"Dim to", L"", y, 300); Combo(kTo, m.dimTo, Percent, 346, at - 15, RIGHT - 346, id + 7); }
+            at = Row(0xE75B, L"Taskbar", L"", y, 200);
+            Pick({ L"Always show it", L"Fade out when unused", L"Hide when unused" }, m.barStyle, 236, at - 15, RIGHT - 236, id + 8);
+            at = Row(0xE7C2, L"Pixel shift", L"", y, 190);
+            Pick({ L"Off", L"Taskbar", L"Taskbar and maximized windows" }, m.shift, 206, at - 15, RIGHT - 206, id + 505);
+            at = Row(0xE712, L"More options", L"", y, 300, C_ADVANCED);
+            SendMessageW(Ctl(WC_BUTTONW, L"More options", BS_AUTOCHECKBOX | BS_NOTIFY | WS_TABSTOP, RIGHT - 32, at - 15, 32, 30, C_ADVANCED), BM_SETCHECK, g_advanced, 0);
+            if (g_advanced) {
+                if (m.barStyle) { at = Row(0, L"Hide the taskbar after", L"", y, 300); Combo(kDelay, m.barDelay, Seconds, 326, at - 15, RIGHT - 326, id + 501); }
+                if (m.barStyle == BarFade) { at = Row(0, L"Fade it over", L"", y, 300); Combo(kFade, m.barFade, FadeTime, 326, at - 15, RIGHT - 326, id + 502); }
+                if (m.mode) Switch(0, L"Stay on during fullscreen games and videos", L"", m.keepLit, y, id + 500);
+                Switch(0, L"Turn this screen off at Good night", L"", m.night, y, id + 9);
+            }
         }
-        y += 14;
-        }
-    }
-    if (g_mons.empty()) { Label(L"No displays found.", X, y, 300); y += 36; }
+        Close(y);
+    } else { Open(y); Row(0xE7F4, L"No displays found", L"", y, RIGHT); Close(y); }
 
     bool nlOn; int kelvin;
-    Label(L"Warm colours", X, y, W - 2 * X, 22, g_title); y += 28;
-    if (NlGet(nlOn, kelvin)) {
-        Check(L"Windows Night light (all screens)", nlOn, X, y, 260, C_NL);
-        Ctl(WC_BUTTONW, L"Schedule...", BS_PUSHBUTTON | WS_TABSTOP, W - X - 110, y - 4, 110, 28, C_NLOPEN); y += 30;
-        Slider(L"Warmth", (6500 - kelvin) * 100 / 5300, true, L"", y, C_NLK, 0);
-    } else { Ctl(WC_BUTTONW, L"Open Windows Night light", BS_PUSHBUTTON | WS_TABSTOP, X, y, 200, 28, C_NLOPEN); y += 42; }
+    heading(L"Night", y);
+    Open(y);
+    bool nl = NlGet(nlOn, kelvin);
+    if (nl) {
+        int top = y;
+        Switch(0xE708, L"Night light", L"Warmer colours on all screens, through Windows", nlOn, y, C_NL);
+        Ctl(WC_BUTTONW, L"Schedule", BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP, RIGHT - 138, (top + y) / 2 - 15, 84, 30, C_NLOPEN);
+        Slider(0, L"Warmth", (6500 - kelvin) * 100 / 5300, true, L"", y, C_NLK);
+    } else { int at = Row(0xE708, L"Night light", L"Warmer colours on all screens, through Windows", y, RIGHT - 90); Ctl(WC_BUTTONW, L"Open", BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP, RIGHT - 84, at - 15, 84, 30, C_NLOPEN); }
+    int at = Row(0xE823, L"Good night when nobody's here for", L"", y, 326);
+    Combo(kAway, g_awayMin, Minutes, 336, at - 15, RIGHT - 336, C_AWAY);
+    Close(y);
 
-    Label(L"All screens", X, y, W - 2 * X, 22, g_title); y += 32;
-    Label(L"Good night when PC is untouched for", X, y + 4, 240); Combo(kAway, g_awayMin, Minutes, X + 240, y, C_AWAY); y += 40;
-    Check(L"Start with Windows", AutostartOn(), X, y, 380, C_AUTOSTART); y += 28;
-    if (g_advanced && !g_mons.empty() && !g_mons[i].automatic) { Check(L"Auto-hide taskbars so windows can use the space", AutoHide(), X, y, 380, C_AUTOHIDE); y += 28; }
-    y += 14;
-    Ctl(WC_BUTTONW, BlackoutText(), BS_PUSHBUTTON | WS_TABSTOP, X, y, 200, 32, C_BLACKNOW);
-    Ctl(WC_BUTTONW, L"Good night (all off)", BS_PUSHBUTTON | WS_TABSTOP, X + 212, y, 200, 32, C_NIGHTNOW); y += 36;
-    Label(g_hotkeyOk ? L"Ctrl+Alt+B" : L"Ctrl+Alt+B is taken", X, y, 200, 20, nullptr, SUBTEXT + 100, SS_CENTER);
-    Label(g_nightKeyOk ? L"Ctrl+Alt+N" : L"Ctrl+Alt+N is taken", X + 212, y, 200, 20, nullptr, SUBTEXT + 101, SS_CENTER); y += 34;
+    heading(L"General", y);
+    Open(y);
+    Switch(0xE7E8, L"Start with Windows", L"", AutostartOn(), y, C_AUTOSTART);
+    if (g_advanced && n && !g_mons[i].automatic) Switch(0xE75B, L"Auto-hide every taskbar", L"Windows' own setting, so windows can use the space", AutoHide(), y, C_AUTOHIDE);
+    Close(y);
+    int half = (W - 2 * PAD - 12) / 2;
+    Ctl(WC_BUTTONW, BlackoutText(), BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP | WS_GROUP, PAD, y, half, 52, C_BLACKNOW);
+    Ctl(WC_BUTTONW, L"Good night (all off)", BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP, PAD + half + 12, y, half, 52, C_NIGHTNOW);
+    y += 52 + PAD;
 
+    // The window is as tall as the page, or as tall as the screen allows.
+    DWORD st = GetWindowLongW(w, GWL_STYLE) & ~WS_VSCROLL;
     RECT r{ 0, 0, S(W), S(y) };
-    AdjustWindowRectExForDpi(&r, GetWindowLongW(w, GWL_STYLE), FALSE, GetWindowLongW(w, GWL_EXSTYLE), g_dpi);
-    SetWindowPos(w, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    AdjustWindowRectExForDpi(&r, st, FALSE, GetWindowLongW(w, GWL_EXSTYLE), g_dpi);
+    int wide = r.right - r.left, high = r.bottom - r.top, was = g_scroll;
+    bool scrolls = high > room;
+    g_tall = scrolls ? S(y) : 0; g_scroll = 0;
+    if (scrolls) { wide += GetSystemMetricsForDpi(SM_CXVSCROLL, g_dpi); high = room; }
+    SetWindowPos(w, nullptr, 0, 0, wide, high, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (scrolls) {
+        RECT c; GetClientRect(w, &c);
+        SCROLLINFO i2{ sizeof i2, SIF_PAGE | SIF_RANGE | SIF_POS }; i2.nMax = g_tall - 1; i2.nPage = c.bottom;
+        SetScrollInfo(w, SB_VERT, &i2, FALSE);
+    }
     SendMessageW(w, WM_SETREDRAW, TRUE, 0);
+    ShowScrollBar(w, SB_VERT, scrolls);
+    if (scrolls) ScrollTo(was);
     RedrawWindow(w, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
-    return r.bottom - r.top;
+    return high;
 }
 static void BuildSettings() {
     HWND f = GetFocus();
@@ -1450,8 +1711,7 @@ static void BuildSettings() {
     MONITORINFO mi{ sizeof mi }; GetMonitorInfoW(MonitorFromWindow(g_settings, MONITOR_DEFAULTTONEAREST), &mi);
     int room = mi.rcWork.bottom - mi.rcWork.top;
     g_dpi = GetDpiForWindow(g_settings);
-    int need = LayOut();
-    if (need > room) { g_dpi = std::max(MulDiv(g_dpi, room - S(12), need), 60); need = LayOut(); }     // small screens: shrink it to fit
+    int need = LayOut(room);
     RECT r; GetWindowRect(g_settings, &r);
     if (r.bottom > mi.rcWork.bottom && !IsIconic(g_settings)) SetWindowPos(g_settings, nullptr, r.left, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - need), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (HWND c = focus ? GetDlgItem(g_settings, focus) : nullptr) SetFocus(c);
@@ -1468,11 +1728,30 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: {
         int id = GetDlgCtrlID((HWND)lp);
-        SetTextColor((HDC)wp, id >= SUBTEXT && id < SUBTEXT + 200 ? g_sub : g_text);
-        SetBkColor((HDC)wp, g_back);
-        return (LRESULT)g_bg;
+        bool card = OnCard((HWND)lp);
+        SetTextColor((HDC)wp, id == SUBTEXT ? g_l.sub : g_l.text);
+        SetBkColor((HDC)wp, card ? g_l.card : g_l.back);
+        return (LRESULT)(card ? g_cardBrush : g_backBrush);
     }
-    case WM_ERASEBKGND: { RECT r; GetClientRect(w, &r); FillRect((HDC)wp, &r, g_bg); return 1; }
+    case WM_ERASEBKGND: if (g_gdip) PaintBack((HDC)wp); return 1;
+    case WM_NOTIFY: {
+        auto* n = (NMCUSTOMDRAW*)lp;
+        wchar_t cls[16] = L"";
+        if (n->hdr.code != NM_CUSTOMDRAW || !GetClassNameW(n->hdr.hwndFrom, cls, 16) || _wcsicmp(cls, WC_BUTTONW)) break;
+        if (n->dwDrawStage == CDDS_PREERASE || n->dwDrawStage == CDDS_PREPAINT) PaintButton(*n);
+        return CDRF_SKIPDEFAULT;
+    }
+    case WM_VSCROLL: {
+        SCROLLINFO i{ sizeof i, SIF_ALL }; GetScrollInfo(w, SB_VERT, &i);
+        int c = LOWORD(wp);
+        ScrollTo(c == SB_LINEUP ? g_scroll - S(40) : c == SB_LINEDOWN ? g_scroll + S(40) : c == SB_PAGEUP ? g_scroll - (int)i.nPage : c == SB_PAGEDOWN ? g_scroll + (int)i.nPage :
+            c == SB_THUMBTRACK || c == SB_THUMBPOSITION ? i.nTrackPos : c == SB_TOP ? 0 : c == SB_BOTTOM ? g_tall : g_scroll);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: if (g_tall) ScrollTo(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * S(80) / WHEEL_DELTA); return 0;
+    case WM_SETTINGCHANGE:                        // light or dark mode or the accent colour was changed
+        if (!lp || !wcscmp((const wchar_t*)lp, L"ImmersiveColorSet")) { LoadLook(WindowsIsDark()); DressWindow(w); PostMessageW(w, WM_APP_REBUILD, 0, 0); }
+        return 0;
     case WM_HSCROLL: {
         int id = GetDlgCtrlID((HWND)lp); size_t i = (id - C_MON) / 10;
         if (id == C_NLK) {
@@ -1502,13 +1781,11 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             int s = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
             size_t i = (size_t)(id - C_MON) % 500 / 10;
             if (s < 0) return 0;
-            if (id == C_SCREEN) { if ((size_t)s < g_mons.size()) g_shown = g_mons[s].key; PostMessageW(w, WM_APP_REBUILD, 0, 0); return 0; }
             if (id == C_AWAY) g_awayMin = kAway[s];
             else if (id >= C_MON && i < g_mons.size()) {
                 Mon& m = g_mons[i];
                 int what = id - C_MON >= 500 ? 100 + (id - C_MON) % 10 : (id - C_MON) % 10;
                 if (what == 8) { m.barStyle = s; PostMessageW(w, WM_APP_REBUILD, 0, 0); }
-                else if (what == 103) { SetAutomatic(m, s == 0); PostMessageW(w, WM_APP_REBUILD, 0, 0); }
                 else if (what == 105) { ResetShift(m); m.shift = s; }
                 else if (what == 101) m.barDelay = kDelay[s];
                 else if (what == 102) m.barFade = kFade[s];
@@ -1521,9 +1798,13 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             SaveGlobals(); Tick();
             return 0;
         }
+        if (code == BN_SETFOCUS && lp) { Reveal((HWND)lp); InvalidateRect((HWND)lp, nullptr, FALSE); }
         if (code != BN_CLICKED) return 0;
         bool on = SendDlgItemMessageW(w, id, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        if (id == C_AUTOSTART) SetAutostart(on);
+        if (id >= C_TAB && id < C_MON) {
+            size_t i = id - C_TAB;
+            if (i < g_mons.size() && g_mons[i].key != g_shown) { g_shown = g_mons[i].key; PostMessageW(w, WM_APP_REBUILD, 0, 0); }
+        } else if (id == C_AUTOSTART) SetAutostart(on);
         else if (id == C_ALLAUTO) { for (auto& m : g_mons) SetAutomatic(m, on); Tray(NIM_MODIFY); Tick(); PostMessageW(w, WM_APP_REBUILD, 0, 0); }
         else if (id == C_AUTOHIDE) SetAutoHide(on);
         else if (id == C_ADVANCED) { g_advanced = on; PostMessageW(w, WM_APP_REBUILD, 0, 0); }
@@ -1541,6 +1822,7 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             int what = id - C_MON >= 500 ? 10 + (id - C_MON) % 10 : (id - C_MON) % 10;
+            if (what == 13) { SetAutomatic(m, on); m.lastActive = GetTickCount64(); SaveMon(m); Tray(NIM_MODIFY); Tick(); PostMessageW(w, WM_APP_REBUILD, 0, 0); return 0; }
             if (what == 14) { m.oled = on; SaveMon(m); LoadMon(m); m.lastActive = GetTickCount64(); Tray(NIM_MODIFY); Tick(); PostMessageW(w, WM_APP_REBUILD, 0, 0); return 0; }
             if (what == 9) m.night = on; else if (what == 10) m.keepLit = on; else return 0;
             SaveMon(m); Tick();
@@ -1557,6 +1839,10 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         g_settings = nullptr;
         for (auto& m : g_mons) m.hw = HwUnknown;
+        return 0;
+    case WM_NCDESTROY:                            // its controls are gone by now
+        for (HFONT* f : { &g_font, &g_bold, &g_small, &g_glyphs, &g_glyphsBig }) if (*f) { DeleteObject(*f); *f = nullptr; }
+        if (g_gdip) { Gdiplus::GdiplusShutdown(g_gdip); g_gdip = 0; }
         Economy(true);
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
@@ -1567,18 +1853,15 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 static void ShowSettings() {
     if (g_settings) { ShowWindow(g_settings, SW_RESTORE); SetForegroundWindow(g_settings); return; }
     Economy(false);
-    DWORD light = 1, cb = sizeof light;
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &cb);
-    g_dark = !light;
-    g_back = g_dark ? RGB(24, 24, 24) : RGB(250, 250, 250); g_text = g_dark ? RGB(235, 235, 235) : RGB(25, 25, 25); g_sub = g_dark ? RGB(150, 150, 150) : RGB(105, 105, 105);
-    if (g_bg) DeleteObject(g_bg);
-    g_bg = CreateSolidBrush(g_back);
+    g_scroll = 0;
+    if (!g_gdip) { Gdiplus::GdiplusStartupInput in; Gdiplus::GdiplusStartup(&g_gdip, &in, nullptr); }
+    LoadLook(WindowsIsDark());
 
     POINT p; GetCursorPos(&p);
     MONITORINFO mi{ sizeof mi }; GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY), &mi);
     g_settings = CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsClass, kApp, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         mi.rcWork.left + 50, mi.rcWork.top + 50, 400, 400, nullptr, nullptr, g_inst, nullptr);
-    BOOL d = g_dark; DwmSetWindowAttribute(g_settings, DWMWA_USE_IMMERSIVE_DARK_MODE, &d, sizeof d);
+    DressWindow(g_settings);
     BuildSettings();
     RECT r; GetWindowRect(g_settings, &r);
     int ww = r.right - r.left, hh = r.bottom - r.top;
