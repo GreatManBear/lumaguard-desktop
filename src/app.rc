@@ -3,16 +3,16 @@
 IDI_APP ICON "app.ico"
 1 RT_MANIFEST "app.manifest"
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,1,1,0
+PRODUCTVERSION 1,1,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 {
   BLOCK "StringFileInfo" { BLOCK "040904B0" {
     VALUE "FileDescription", "LumaGuard Desktop"
     VALUE "ProductName", "LumaGuard Desktop"
-    VALUE "FileVersion", "1.1.0"
-    VALUE "ProductVersion", "1.1.0"
+    VALUE "FileVersion", "1.1.1"
+    VALUE "ProductVersion", "1.1.1"
     VALUE "OriginalFilename", "LumaGuard-Desktop.exe"
     VALUE "LegalCopyright", "MIT licence"
   } }

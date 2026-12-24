@@ -45,7 +45,7 @@
 using std::wstring;
 using std::vector;
 
-static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.1.0";
+static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.1.1";
 static const wchar_t kMainClass[] = L"LumaGuardMain";
 static const wchar_t kOverlayClass[] = L"LumaGuardOverlay";
 static const wchar_t kBarClass[] = L"LumaGuardBar";
@@ -107,7 +107,7 @@ static HINSTANCE g_inst;
 static HWND g_main, g_settings;
 static vector<Mon> g_mons;
 static wstring g_dir, g_ini, g_logPath;
-static UINT g_taskbarCreated;
+static UINT g_taskbarCreated, g_nightMsg;
 static int g_awayMin = 15;
 static wstring g_shown;                  // key of the screen picked in Settings
 static bool g_night = false, g_displaysOff = false;   // Good night: everything black, then the displays are switched off
@@ -1059,15 +1059,21 @@ static bool KeepLit(Mon& m, ULONGLONG now, ULONGLONG idle) {
     return false;
 }
 
+// Lets other apps, such as one running a desk display, follow Good night. The registered message "LumaGuard.Night" is broadcast with
+// wParam 1 when it starts and 0 when it ends, lParam = fade in ms. Sent to the LumaGuardMain window with wParam 2 it returns 1 during Good night.
+static void AnnounceNight() { if (g_nightMsg) PostMessageW(HWND_BROADCAST, g_nightMsg, g_night, g_night ? 600 : 120); }
+
 static void StartNight(const wchar_t* why, bool asked = true) {
     if (g_night) return;
     Log(L"Good night (%s)", why);
     g_night = true; g_nightAsked = asked; g_nightSince = GetTickCount64(); g_offAt = g_nightSince + 20000;
+    AnnounceNight();
 }
 static void EndNight(const wchar_t* why) {
     if (!g_night) return;
     Log(L"Good morning (%s)", why);
     g_night = false; g_offAt = 0; g_lastInput = GetTickCount64();
+    AnnounceNight();
     for (auto& m : g_mons) { Touch(m, g_lastInput); m.manual = false; }
 }
 
@@ -1612,6 +1618,7 @@ static LRESULT CALLBACK BarProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbarCreated && msg) { Tray(NIM_ADD); return 0; }
+    if (msg == g_nightMsg && msg) return wp == 2 && g_night;
     switch (msg) {
     case WM_TIMER:
         if (wp == T_TICK) Tick(); else if (wp == T_FADE) Fade(); else if (wp == T_REFRESH) Refresh();
@@ -1692,6 +1699,7 @@ static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        if (g_night) { g_night = false; AnnounceNight(); }
         for (auto& m : g_mons) ResetShift(m), DropBar(m), DropOverlay(m);
         Tray(NIM_DELETE);
         PostQuitMessage(0);
@@ -1730,6 +1738,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_main = CreateWindowExW(WS_EX_TOOLWINDOW, kMainClass, kApp, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     if (!g_main) return 1;
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_nightMsg = RegisterWindowMessageW(L"LumaGuard.Night");
     g_hotkeyOk = RegisterHotKey(g_main, HK_BLACKOUT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'B');
     g_nightKeyOk = RegisterHotKey(g_main, HK_NIGHT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'N');
     g_lastInput = GetTickCount64();
