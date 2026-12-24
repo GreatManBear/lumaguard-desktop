@@ -3,7 +3,8 @@
 // Design rules:
 //  * Monitors are identified by the panel itself (EDID maker + serial), never by Windows' display number.
 //  * An overlay window exists only while something is dimmed. While the screen is lit there is nothing on it.
-//  * One coarse timer: 1 s normally, 100 ms only while a screen is dimmed so it wakes quickly.
+//  * One coarse timer that Windows may line up with its own work: 1 s normally, 250 ms while something is covered, 5 s while the
+//    displays are off or the app is paused. The precise system timer is never requested, and nothing here keeps the PC awake.
 //  * Pixel shift moves real windows by a pixel at a time, never the picture, so nothing is redrawn, blurred or captured.
 //  * No input hooks, no gamma ramps, nothing left behind if the process dies.
 //  * Brightness uses the best control the screen offers: its own (laptop panel, DDC/CI or Samsung's network control), then Windows'
@@ -45,7 +46,7 @@
 using std::wstring;
 using std::vector;
 
-static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.1.1";
+static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.1.2";
 static const wchar_t kMainClass[] = L"LumaGuardMain";
 static const wchar_t kOverlayClass[] = L"LumaGuardOverlay";
 static const wchar_t kBarClass[] = L"LumaGuardBar";
@@ -90,6 +91,7 @@ struct Mon {
     wstring note;                // status of the network link, shown in Settings
     bool pairing = false;
     wstring why;                 // why it is being kept lit, for the log
+    bool kept = false; ULONGLONG keptAt = 0;    // the last answer of KeepLit, and when
     bool hdrLocked = false;      // ignores its own brightness control while HDR is on
     int soft = 100;              // overlay brightness, the last resort
     HWND ov = nullptr;
@@ -121,7 +123,7 @@ static bool g_refreshPending = false;
 static int g_refreshTries = 0;
 static UINT g_tickMs = 0;
 static bool g_hotkeyOk = false, g_nightKeyOk = false;
-static ULONGLONG g_lastFade = 0;
+static ULONGLONG g_lastFade = 0, g_lastTick = 0;
 
 // ---------------------------------------------------------------- helpers
 
@@ -789,17 +791,19 @@ static HWND VideoOn(const Mon& m) {
 
 // Xbox-style pads (and the built-in controls of most handhelds) don't count as input for Windows, so look at them before
 // treating a screen as unused. Only buttons and clear stick movements count; a drifting stick doesn't.
+static bool g_pads[4], g_padsNew = true;  // connected ones, and whether to look for new ones: when Windows reports a device change
+static bool PadConnected() { return g_pads[0] || g_pads[1] || g_pads[2] || g_pads[3]; }
 static bool PadActive(ULONGLONG tick) {
     static ULONGLONG asked = 0; static bool answer = false;
     if (asked == tick) return answer;
     asked = tick; answer = false;
     typedef DWORD(WINAPI * Fn)(DWORD, XINPUT_STATE*);
     static Fn fn = [] { HMODULE d = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); return d ? (Fn)GetProcAddress(d, "XInputGetState") : nullptr; }();
-    static XINPUT_GAMEPAD was[4]; static bool on[4]; static ULONGLONG scan = 0;
+    static XINPUT_GAMEPAD was[4]; static ULONGLONG scan = 0; auto& on = g_pads;
     if (!fn) return false;
     ULONGLONG now = GetTickCount64();
-    bool full = !scan || now - scan > 10000;   // empty slots are slow to query, so only rescan them now and then
-    if (full) scan = now;
+    bool full = g_padsNew || now - scan > 60000;   // empty slots are slow to query
+    if (full) { scan = now; g_padsNew = false; }
     for (DWORD i = 0; i < 4; i++) {
         if (!on[i] && !full) continue;
         XINPUT_STATE s{}; bool ok = fn(i, &s) == ERROR_SUCCESS;
@@ -869,6 +873,15 @@ static void Fade() {
     if (!busy) KillTimer(g_main, T_FADE);
 }
 
+// Is another program's window on top of ours? Raising a window that is on top already would only make Windows work for nothing.
+static bool Covered(HWND w, const RECT& rc) {
+    for (HWND p = w; (p = GetWindow(p, GW_HWNDPREV)) != nullptr;) {
+        RECT r, x; DWORD pid = 0;
+        if (IsWindowVisible(p) && GetWindowRect(p, &r) && IntersectRect(&x, &r, &rc) && GetWindowThreadProcessId(p, &pid) && pid != GetCurrentProcessId() && !Cloaked(p)) return true;
+    }
+    return false;
+}
+
 // ---- Taskbar. Windows can only auto-hide it on every display at once, so on chosen screens it gets a black cover instead
 // (OLED pixels off), which takes the first mouse movement over it as the signal to disappear. Hiding the real taskbar on one
 // screen was tried and dropped: Explorer undoes it at random and a crash could leave it hidden.
@@ -912,6 +925,8 @@ static void UpdateBar(Mon& m, const POINT* pt, ULONGLONG now) {
         m.barAlpha = m.barStyle == BarFade ? 1 : 255;
         SetLayeredWindowAttributes(m.bar, 0, (BYTE)m.barAlpha, LWA_ALPHA);
     }
+    RECT at;
+    if (IsWindowVisible(m.bar) && GetWindowRect(m.bar, &at) && EqualRect(&at, &r) && !Covered(m.bar, r)) return;
     SetWindowPos(m.bar, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
 }
 
@@ -1002,6 +1017,7 @@ static void UpdateShift(Mon& m, ULONGLONG now) {
     m.placed.erase(std::remove_if(m.placed.begin(), m.placed.end(), [](const Placed& p) { return !IsWindow(p.w); }), m.placed.end());
     POINT at;
     if (!c.w || !WindowOffset(m, c.w, at)) return;
+    if (DisplayRequired() && VideoOn(m) == c.w) return;      // a playing video changes by itself, and moving it could cost a frame
     Placed* p = nullptr;
     for (auto& q : m.placed) if (q.w == c.w) p = &q;
     if (!p) { m.placed.push_back({ c.w }); p = &m.placed.back(); }
@@ -1041,6 +1057,7 @@ static bool OffMeansSleep() {
 }
 static const wchar_t* StateName(State s) { return s == Lit ? L"lit" : s == Dim ? L"dimmed" : L"black"; }
 
+static const ULONGLONG kKeepLitMs = 5000;      // it looks through the open windows, so not on every tick
 static bool KeepLit(Mon& m, ULONGLONG now, ULONGLONG idle) {
     if (!m.keepLit) return false;
     auto because = [&](const wchar_t* what, HWND w) {
@@ -1051,7 +1068,7 @@ static bool KeepLit(Mon& m, ULONGLONG now, ULONGLONG idle) {
     if (HWND w = FullscreenOn(m)) {
         because(L"fullscreen: ", w);
         if (PadActive(now)) g_lastInput = now;
-        if (g_lastInput == now || DisplayRequired()) { m.lastActive = now; return true; }
+        if (now - g_lastInput < kKeepLitMs + 1000 || DisplayRequired()) { m.lastActive = now; return true; }
         return idle < 30 * 60000ull;       // a game left on a static screen shouldn't be protected forever
     }
     if (!DisplayRequired()) return false;
@@ -1080,7 +1097,7 @@ static void EndNight(const wchar_t* why) {
 static void Tick() {
     static DWORD lastInput = 0; static POINT lastPt{ LONG_MIN, 0 }; static ULONGLONG lastMove = 0; static LONGLONG sig = 0;
     if (g_refreshPending) return;
-    ULONGLONG now = GetTickCount64();
+    ULONGLONG now = GetTickCount64(); g_lastTick = now;
 
     // Safety net in case a display change message never arrived.
     LONGLONG s = GetSystemMetrics(SM_CMONITORS) + 31ll * GetSystemMetrics(SM_CXVIRTUALSCREEN) + 131071ll * GetSystemMetrics(SM_CYVIRTUALSCREEN)
@@ -1148,7 +1165,10 @@ static void Tick() {
         } else if (m.mode && !Paused()) {
             if (idle >= m.idleMin * 60000ull) want = (State)m.mode;
             if (want != Lit && PadOn(m, now)) { Touch(m, now); g_lastInput = now; want = Lit; }
-            if (want != Lit && KeepLit(m, now, idle)) want = Lit;
+            if (want != Lit) {
+                if (!m.keptAt || now - m.keptAt >= kKeepLitMs) { m.kept = KeepLit(m, now, idle); m.keptAt = now; }
+                if (m.kept) want = Lit;
+            }
         }
         int base = !m.hdr && m.soft < 100 && !FullscreenOn(m) ? 255 * (100 - m.soft) / 100 : 0;   // off in fullscreen so games keep their fast present path
         int target = want == Black ? 255 : want == Dim ? std::max(base, 255 * (100 - m.dimTo) / 100) : base;
@@ -1160,7 +1180,7 @@ static void Tick() {
         UpdateBar(m, havePt ? &pt : nullptr, now);
         if (!g_night) UpdateShift(m, now);
         if (m.alpha != m.target || (m.bar && m.barStyle == BarFade && m.barAlpha < 255)) fade = true;
-        if (m.alpha == m.target && m.ov) SetWindowPos(m.ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);  // stay above the taskbar
+        if (m.alpha == m.target && m.ov && Covered(m.ov, m.rc)) SetWindowPos(m.ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);  // stay above the taskbar
     }
     if (fade) { g_lastFade = GetTickCount64(); SetTimer(g_main, T_FADE, 15, nullptr); }
     SetTick();
@@ -1168,16 +1188,15 @@ static void Tick() {
 
 static void SetTick() {
     UINT ms = 5000;
-    if (g_displaysOff) ms = 1000;
+    if (g_displaysOff) ms = PadConnected() ? 1000 : 5000;     // Windows says when they come back on; only a controller has to be watched
     else for (auto& m : g_mons) {
-        if (g_night) { ms = 250; break; }
-        if (m.state != Lit) { ms = 100; break; }
-        if (m.bar) { ms = 250; continue; }
-        if (m.mode || m.barStyle || g_awayMin || g_sleepAt || m.shift || m.soft < 100) ms = std::min(ms, 1000u);
+        if (g_night || m.state != Lit || m.bar) { ms = 250; break; }
+        if (Paused() && !m.ov) continue;
+        if (m.mode || m.barStyle || g_awayMin || g_sleepAt || m.shift || m.soft < 100) ms = 1000;
     }
     if (ms == g_tickMs) return;
     g_tickMs = ms;
-    SetCoalescableTimer(g_main, T_TICK, ms, nullptr, ms >= 1000 ? 250 : TIMERV_DEFAULT_COALESCING);
+    SetCoalescableTimer(g_main, T_TICK, ms, nullptr, ms >= 5000 ? 1000 : ms >= 1000 ? 500 : 50);
 }
 
 // Black out means the OLED screens, or every screen where there is none.
@@ -1439,6 +1458,12 @@ static void BuildSettings() {
     for (auto& m : g_mons) if (m.key == g_shown && m.hw == HwUnknown && !m.clone) PanelPost(m, -1);
 }
 
+// Efficiency mode: Windows runs this on its most economical cores and clock speeds. Off while Settings is open.
+static void Economy(bool on) {
+    PROCESS_POWER_THROTTLING_STATE s{ PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, on ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0ul };
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s);
+}
+
 static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: {
@@ -1532,6 +1557,7 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         g_settings = nullptr;
         for (auto& m : g_mons) m.hw = HwUnknown;
+        Economy(true);
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
     }
@@ -1540,6 +1566,7 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 static void ShowSettings() {
     if (g_settings) { ShowWindow(g_settings, SW_RESTORE); SetForegroundWindow(g_settings); return; }
+    Economy(false);
     DWORD light = 1, cb = sizeof light;
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &cb);
     g_dark = !light;
@@ -1596,6 +1623,9 @@ static LRESULT CALLBACK OverlayProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETCURSOR: SetCursor(nullptr); return TRUE;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_CLOSE: return 0;
+    case WM_MOUSEMOVE:                          // wake at once instead of at the next tick
+        if (GetTickCount64() - g_lastTick >= 50) PostMessageW(g_main, WM_TIMER, T_TICK, 0);
+        return 0;
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_MOUSEWHEEL:
         for (auto& m : g_mons) if (m.ov == w) { m.manual = false; Touch(m, GetTickCount64()); }
         PostMessageW(g_main, WM_TIMER, T_TICK, 0);
@@ -1625,6 +1655,7 @@ static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DISPLAYCHANGE: OnDisplayChange(); return 0;
     case WM_DEVICECHANGE:                       // a monitor was plugged in or removed
+        g_padsNew = true;
         if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) { if (!g_displaysOff) Log(L"Monitor %s", wp == DBT_DEVICEARRIVAL ? L"connected" : L"disconnected"); OnDisplayChange(); }
         return TRUE;
     case WM_POWERBROADCAST:
@@ -1686,15 +1717,15 @@ static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case M_NIGHT: StartNight(L"menu"); Tick(); break;
         case M_SETTINGS: ShowSettings(); break;
         case M_EXIT: DestroyWindow(w); break;
-        case M_RESUME: g_pauseUntil = 0; for (auto& m : g_mons) Touch(m, now); Tray(NIM_MODIFY); break;
+        case M_RESUME: g_pauseUntil = 0; for (auto& m : g_mons) Touch(m, now); Tray(NIM_MODIFY); Tick(); break;
         case M_IN30: g_sleepAt = now + 30 * 60000ull; SetTick(); break;
         case M_IN60: g_sleepAt = now + 60 * 60000ull; SetTick(); break;
         case M_IN120: g_sleepAt = now + 120 * 60000ull; SetTick(); break;
         case M_INCANCEL: g_sleepAt = 0; break;
-        case M_PAUSE30: g_pauseUntil = now + 30 * 60000ull; Tray(NIM_MODIFY); break;
-        case M_PAUSE60: g_pauseUntil = now + 60 * 60000ull; Tray(NIM_MODIFY); break;
-        case M_PAUSE120: g_pauseUntil = now + 120 * 60000ull; Tray(NIM_MODIFY); break;
-        case M_PAUSEINF: g_pauseUntil = ~0ull; Tray(NIM_MODIFY); break;
+        case M_PAUSE30: g_pauseUntil = now + 30 * 60000ull; Tray(NIM_MODIFY); Tick(); break;
+        case M_PAUSE60: g_pauseUntil = now + 60 * 60000ull; Tray(NIM_MODIFY); Tick(); break;
+        case M_PAUSE120: g_pauseUntil = now + 120 * 60000ull; Tray(NIM_MODIFY); Tick(); break;
+        case M_PAUSEINF: g_pauseUntil = ~0ull; Tray(NIM_MODIFY); Tick(); break;
         }
         return 0;
     }
@@ -1748,6 +1779,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     RegisterDeviceNotificationW(g_main, &db, DEVICE_NOTIFY_WINDOW_HANDLE);
     Log(L"Started %s%s", kVersion, g_hotkeyOk ? L"" : L" (Ctrl+Alt+B is taken by another app)");
     Tray(NIM_ADD);
+    Economy(true);
     Refresh();
     if (firstRun) { SaveGlobals(); for (auto& m : g_mons) SaveMon(m); ShowSettings(); }
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);

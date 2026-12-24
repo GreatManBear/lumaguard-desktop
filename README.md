@@ -19,7 +19,7 @@ you plug them in.
   it lit, and so does playing with an Xbox-style controller.
 - **Taskbar:** fades or switches to black once a screen has been unused for a while.
 - **Pixel shift:** moves the taskbar, and a window that has been maximized for 5 minutes, one pixel at a time and never more
-  than a few pixels. It works with any app and doesn't read the screen. Fullscreen games and videos aren't moved.
+  than a few pixels. It works with any app and doesn't read the screen. Fullscreen games and playing videos aren't moved.
 - **Good night** (Ctrl+Alt+N): every screen goes black, then powers off after 20 seconds. Screens can be left out; then the
   others only go black, because Windows can't power off just one. It can also start on a timer or when nobody touches the
   PC. A key, a click or a real mouse movement brings everything back.
