@@ -5,7 +5,7 @@ when you leave. It works with any monitor or laptop screen and takes extra care 
 
 ![Settings window](docs/settings.png)
 
-One native program: about 350 KB, 2 MB of memory (5 MB once you have opened Settings), and no measurable processor use while it waits.
+One native program: about 370 KB, 2 MB of memory (5 MB once you have opened Settings), and no measurable processor use while it waits.
 
 ## What it does
 
@@ -39,6 +39,9 @@ extend, duplicate and single-screen modes doesn't mix up your settings.
 
 You need Windows 11. The program isn't signed, so Windows may warn you the first time: choose **More info**, then
 **Run anyway**. Each release lists a SHA-256 so you can check your download.
+
+Once a day the app asks GitHub for the newest version number and tells you in Settings and the tray menu if there is one. It
+sends nothing about you or your PC beyond what any web request does, and installs nothing. You can switch this off in Settings.
 
 To update, choose **Exit** from the tray menu and replace the file. Your settings stay.
 

@@ -48,18 +48,19 @@ namespace Gdiplus { using std::min; using std::max; }      // its headers expect
 using std::wstring;
 using std::vector;
 
-static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.2.0";
+static const wchar_t kApp[] = L"LumaGuard Desktop", kVersion[] = L"1.3.0";
 static const wchar_t kMainClass[] = L"LumaGuardMain";
 static const wchar_t kOverlayClass[] = L"LumaGuardOverlay";
 static const wchar_t kBarClass[] = L"LumaGuardBar";
 static const wchar_t kSettingsClass[] = L"LumaGuardSettings";
+static const wchar_t kGitHub[] = L"https://github.com/GreatManBear/lumaguard-desktop";
 static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-enum { WM_APP_TRAY = WM_APP + 1, WM_APP_SHOW, WM_APP_PANEL, WM_APP_PAIR, WM_APP_TEST_IDLE, WM_APP_REBUILD, WM_APP_TEST_SHIFT, WM_APP_TEST_OFF };   // TEST_IDLE: wParam = milliseconds of idle time to pretend have passed; TEST_SHIFT: wParam = minutes to skip ahead; TEST_OFF: wParam = displays are off
+enum { WM_APP_TRAY = WM_APP + 1, WM_APP_SHOW, WM_APP_PANEL, WM_APP_PAIR, WM_APP_TEST_IDLE, WM_APP_REBUILD, WM_APP_TEST_SHIFT, WM_APP_TEST_OFF, WM_APP_UPDATE };   // TEST_IDLE: wParam = milliseconds of idle time to pretend have passed; TEST_SHIFT: wParam = minutes to skip ahead; TEST_OFF: wParam = displays are off
 enum { T_TICK = 1, T_FADE, T_REFRESH };
 enum { HK_BLACKOUT = 1, HK_NIGHT };
-enum { M_BLACKOUT = 100, M_SETTINGS, M_EXIT, M_NIGHT, M_RESUME, M_PAUSE30, M_PAUSE60, M_PAUSE120, M_PAUSEINF, M_IN30, M_IN60, M_IN120, M_INCANCEL };
-enum { C_AWAY = 501, C_AUTOSTART, C_ADVANCED, C_AUTOHIDE, C_ALLAUTO, C_BLACKNOW, C_NIGHTNOW, C_NL = 520, C_NLK, C_NLKVAL, C_NLOPEN, C_TAB = 600, C_MON = 1000 };  // C_MON + 10*i + {0 when-unused combo, 1 panel slider, 2 its value, 3 HDR slider, 4 its value, 5 connect button,
+enum { M_BLACKOUT = 100, M_SETTINGS, M_EXIT, M_NIGHT, M_RESUME, M_PAUSE30, M_PAUSE60, M_PAUSE120, M_PAUSEINF, M_IN30, M_IN60, M_IN120, M_INCANCEL, M_UPDATE };
+enum { C_AWAY = 501, C_AUTOSTART, C_ADVANCED, C_AUTOHIDE, C_ALLAUTO, C_BLACKNOW, C_NIGHTNOW, C_NL = 520, C_NLK, C_NLKVAL, C_NLOPEN, C_UPDATE = 530, C_UPDATESUB, C_UPDATEAUTO, C_GITHUB, C_TAB = 600, C_MON = 1000 };  // C_MON + 10*i + {0 when-unused combo, 1 panel slider, 2 its value, 3 HDR slider, 4 its value, 5 connect button,
                                                                                       // 6 idle time, 7 dim level, 8 taskbar style, 9 Good night; + 500 keep lit, + 501 taskbar delay, + 502 taskbar fade,
                                                                                       // + 503 automatic/custom, + 504 is an OLED, + 505 pixel shift}
 
@@ -596,6 +597,76 @@ static DWORD WINAPI PairThread(void* p) {
     return 0;
 }
 
+// ---------------------------------------------------------------- updates
+
+// Once a day, and only if that's switched on, it asks GitHub for the number of the newest release. Nothing is sent but the app's
+// name, and nothing is downloaded: the button opens the release page in the browser.
+static bool g_updateAuto = true, g_checking = false, g_checkFailed = false;
+static int g_newest = 0;                 // as VersionNumber, 0 = never looked
+static ULONGLONG g_checkAt = 0;          // when to look next
+static const int kHour = 3600000;
+
+static int VersionNumber(const char* s) {      // "v1.2.3" -> 1002003, or 0 for anything else
+    int a, b, c, end = 0;
+    if (*s == 'v') s++;
+    if (sscanf_s(s, "%3d.%3d.%3d%n", &a, &b, &c, &end) != 3 || s[end] || a < 0 || b < 0 || c < 0) return 0;
+    return a * 1000000 + b * 1000 + c;
+}
+static int ThisVersion() { static const int v = VersionNumber(Utf8(kVersion).c_str()); return v; }
+static bool UpdateReady() { return g_newest > ThisVersion(); }
+static wstring NewestName() { return std::to_wstring(g_newest / 1000000) + L"." + std::to_wstring(g_newest / 1000 % 1000) + L"." + std::to_wstring(g_newest % 1000); }
+static int HoursNow() { FILETIME t; GetSystemTimeAsFileTime(&t); return (int)(((ULONGLONG)t.dwHighDateTime << 32 | t.dwLowDateTime) / 36000000000ull); }
+
+static int NewestRelease() {             // 0 = couldn't find out
+    struct H { HINTERNET h; ~H() { if (h) WinHttpCloseHandle(h); } };
+    H s{ WinHttpOpen(kApp, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0) };
+    H c{ s.h ? WinHttpConnect(s.h, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr };
+    H r{ c.h ? WinHttpOpenRequest(c.h, L"GET", L"/repos/GreatManBear/lumaguard-desktop/releases/latest", nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE) : nullptr };
+    if (!r.h) return 0;
+    WinHttpSetTimeouts(r.h, 10000, 10000, 10000, 10000);
+    DWORD code = 0, cb = sizeof code, got;
+    if (!WinHttpSendRequest(r.h, L"Accept: application/vnd.github+json\r\n", (DWORD)-1, nullptr, 0, 0, 0) || !WinHttpReceiveResponse(r.h, nullptr)) return 0;
+    WinHttpQueryHeaders(r.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code, &cb, nullptr);
+    if (code != 200) return 0;
+    std::string reply; char buf[4096];
+    while (reply.size() < 262144 && WinHttpReadData(r.h, buf, sizeof buf, &got) && got) reply.append(buf, got);
+    return VersionNumber(JsonGet(reply, "tag_name").c_str());
+}
+static DWORD WINAPI UpdateThread(void*) { PostMessageW(g_main, WM_APP_UPDATE, NewestRelease(), 0); return 0; }
+static wstring UpdateText() {
+    return g_checking ? L"Checking..." : UpdateReady() ? NewestName() + L" is available" : g_checkFailed ? L"Could not check" : g_newest ? L"Up to date" : L"Not checked yet";
+}
+static void ShowUpdate() {               // changes the texts in place, so it never interrupts what the user is doing in Settings
+    if (!g_settings) return;
+    SetDlgItemTextW(g_settings, C_UPDATESUB, UpdateText().c_str());
+    SetDlgItemTextW(g_settings, C_UPDATE, UpdateReady() ? L"Get it" : L"Check");
+}
+static void PlanCheck() {                // a day after the last one, but not in the first minute after starting
+    int since = HoursNow() - IniInt(L"General", L"UpdateCheckedAtHour", 0);
+    g_checkAt = GetTickCount64() + (since >= 0 && since < 24 ? (24 - since) * (ULONGLONG)kHour : 60000);
+}
+static void CheckForUpdate() {
+    if (g_checking) return;
+    g_checkAt = GetTickCount64() + kHour;      // when it fails, for example without a connection
+    HANDLE t = CreateThread(nullptr, 0, UpdateThread, nullptr, 0, nullptr);
+    if (t) { CloseHandle(t); g_checking = true; }
+    ShowUpdate();
+}
+static void Tray(DWORD msg);
+static void UpdateChecked(int newest) {
+    g_checking = false;
+    if (newest) {
+        if (newest != g_newest) Log(L"Newest release: %d.%d.%d", newest / 1000000, newest / 1000 % 1000, newest % 1000);
+        g_newest = newest;
+        IniSet(L"General", L"UpdateCheckedAtHour", HoursNow()); IniSet(L"General", L"NewestRelease", newest);
+        PlanCheck();
+        Tray(NIM_MODIFY);
+    } else if (!g_checkFailed) Log(L"Couldn't look for updates");
+    g_checkFailed = !newest;
+    ShowUpdate();
+}
+static void OpenPage(const wchar_t* after) { ShellExecuteW(nullptr, L"open", (wstring(kGitHub) + after).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+
 // ---------------------------------------------------------------- brightness worker (slow calls stay off the UI thread)
 
 struct Job { wstring key; HMONITOR h; int set; unsigned gen; NetLink link; wstring panel; };   // set < 0 = read
@@ -1044,7 +1115,7 @@ static void Tray(DWORD msg) {
     n.uCallbackMessage = WM_APP_TRAY;
     static HICON icon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     n.hIcon = icon;
-    wstring tip = wstring(kApp) + (Paused() ? L": paused" : L"");
+    wstring tip = wstring(kApp) + (Paused() ? L": paused" : L"") + (UpdateReady() ? L"\n" + NewestName() + L" is available" : L"");
     wcsncpy_s(n.szTip, tip.c_str(), _TRUNCATE);
     if (!Shell_NotifyIconW(msg, &n) && msg == NIM_MODIFY) Shell_NotifyIconW(NIM_ADD, &n);
 }
@@ -1152,6 +1223,7 @@ static void Tick() {
     }
 
     if (used) for (auto& m : g_mons) if (used == m.h) Touch(m, now);
+    if (g_updateAuto && !g_night && !g_displaysOff && now >= g_checkAt) CheckForUpdate();
     if (g_displaysOff) { SetTick(); return; }       // nothing to protect, and some monitors come and go while they sleep
 
     bool fade = false;
@@ -1554,7 +1626,7 @@ static void Icon(wchar_t c, int y, int h) {
     if (c) g_icons.push_back({ c, { S(28), S(y), S(52), S(y + h) } });
 }
 // Returns the middle of the row. id = a switch the title should also flip.
-static int Row(wchar_t icon, const wchar_t* title, const wstring& sub, int& y, int right, int id = 0) {
+static int Row(wchar_t icon, const wchar_t* title, const wstring& sub, int& y, int right, int id = 0, int subId = SUBTEXT) {
     int w = right - LEFT - 10, h = 0;
     if (!sub.empty()) {
         HDC dc = GetDC(g_settings); HGDIOBJ old = SelectObject(dc, g_small);
@@ -1565,7 +1637,7 @@ static int Row(wchar_t icon, const wchar_t* title, const wstring& sub, int& y, i
     int all = h ? h + 43 : 46, top = y;
     Icon(icon, y, all);
     Label(title, LEFT, y + (h ? 11 : 13), w, 20, nullptr, id ? id + 20000 : -1, id ? SS_NOTIFY : 0);
-    if (h) Label(sub.c_str(), LEFT, y + 31, w, h, g_small, SUBTEXT);
+    if (h) Label(sub.c_str(), LEFT, y + 31, w, h, g_small, subId);
     y += all;
     return top + all / 2;
 }
@@ -1680,6 +1752,14 @@ static int LayOut(int room) {      // returns the window height
     Switch(0xE7E8, L"Start with Windows", L"", AutostartOn(), y, C_AUTOSTART);
     if (g_advanced && n && !g_mons[i].automatic) Switch(0xE75B, L"Auto-hide every taskbar", L"Windows' own setting, so windows can use the space", AutoHide(), y, C_AUTOHIDE);
     Close(y);
+
+    heading(L"About", y);
+    Open(y);
+    auto button = [](const wchar_t* t, int at, int id) { Ctl(WC_BUTTONW, t, BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP | WS_GROUP, RIGHT - 84, at - 15, 84, 30, id); };
+    button(UpdateReady() ? L"Get it" : L"Check", Row(0xE946, (wstring(kApp) + L" " + kVersion).c_str(), UpdateText(), y, RIGHT - 90, 0, C_UPDATESUB), C_UPDATE);
+    Switch(0xE895, L"Look for updates once a day", L"Asks GitHub for the newest version number. Nothing is installed.", g_updateAuto, y, C_UPDATEAUTO);
+    button(L"Open", Row(0xE774, L"GitHub", L"Code, downloads and problems", y, RIGHT - 90), C_GITHUB);
+    Close(y);
     int half = (W - 2 * PAD - 12) / 2;
     Ctl(WC_BUTTONW, BlackoutText(), BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP | WS_GROUP, PAD, y, half, 52, C_BLACKNOW);
     Ctl(WC_BUTTONW, L"Good night (all off)", BS_PUSHBUTTON | BS_NOTIFY | WS_TABSTOP, PAD + half + 12, y, half, 52, C_NIGHTNOW);
@@ -1729,7 +1809,7 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: {
         int id = GetDlgCtrlID((HWND)lp);
         bool card = OnCard((HWND)lp);
-        SetTextColor((HDC)wp, id == SUBTEXT ? g_l.sub : g_l.text);
+        SetTextColor((HDC)wp, id == SUBTEXT || id == C_UPDATESUB ? g_l.sub : g_l.text);
         SetBkColor((HDC)wp, card ? g_l.card : g_l.back);
         return (LRESULT)(card ? g_cardBrush : g_backBrush);
     }
@@ -1807,6 +1887,9 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == C_AUTOSTART) SetAutostart(on);
         else if (id == C_ALLAUTO) { for (auto& m : g_mons) SetAutomatic(m, on); Tray(NIM_MODIFY); Tick(); PostMessageW(w, WM_APP_REBUILD, 0, 0); }
         else if (id == C_AUTOHIDE) SetAutoHide(on);
+        else if (id == C_UPDATE) { if (UpdateReady()) OpenPage(L"/releases/latest"); else CheckForUpdate(); }
+        else if (id == C_UPDATEAUTO) { g_updateAuto = on; IniSet(L"General", L"LookForUpdates", on); if (on) PlanCheck(); }
+        else if (id == C_GITHUB) OpenPage(L"");
         else if (id == C_ADVANCED) { g_advanced = on; PostMessageW(w, WM_APP_REBUILD, 0, 0); }
         else if (id == C_NL) NlSetOn(on);
         else if (id == C_NLOPEN) ShellExecuteW(nullptr, L"open", L"ms-settings:nightlight", nullptr, nullptr, SW_SHOWNORMAL);
@@ -1891,6 +1974,7 @@ static void TrayMenu() {
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)pause, L"Pause protection");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (UpdateReady()) AppendMenuW(menu, 0, M_UPDATE, (L"Get " + NewestName()).c_str());
     AppendMenuW(menu, 0, M_SETTINGS, L"Settings");
     AppendMenuW(menu, 0, M_EXIT, L"Exit");
     SetMenuDefaultItem(menu, M_SETTINGS, FALSE);
@@ -1982,6 +2066,7 @@ static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         delete r;
         return 0;
     }
+    case WM_APP_UPDATE: UpdateChecked((int)wp); return 0;
     case WM_APP_PAIR: {
         auto* r = (PairResult*)lp;
         if (r->ok) SaveLink(r->key, r->link);
@@ -1999,6 +2084,7 @@ static LRESULT CALLBACK MainProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case M_BLACKOUT: ToggleBlackout(); break;
         case M_NIGHT: StartNight(L"menu"); Tick(); break;
         case M_SETTINGS: ShowSettings(); break;
+        case M_UPDATE: OpenPage(L"/releases/latest"); break;
         case M_EXIT: DestroyWindow(w); break;
         case M_RESUME: g_pauseUntil = 0; for (auto& m : g_mons) Touch(m, now); Tray(NIM_MODIFY); Tick(); break;
         case M_IN30: g_sleepAt = now + 30 * 60000ull; SetTick(); break;
@@ -2035,6 +2121,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_ini = g_dir + L"LumaGuard Desktop.ini"; g_logPath = g_dir + L"LumaGuard Desktop.log";
     bool firstRun = GetFileAttributesW(g_ini.c_str()) == INVALID_FILE_ATTRIBUTES;
     g_awayMin = IniInt(L"General", L"GoodNightAfterMinutes", 15);
+    g_updateAuto = IniInt(L"General", L"LookForUpdates", 1);
+    g_newest = IniInt(L"General", L"NewestRelease", 0);
+    PlanCheck();
 
     (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX ic{ sizeof ic, ICC_BAR_CLASSES | ICC_STANDARD_CLASSES }; InitCommonControlsEx(&ic);
